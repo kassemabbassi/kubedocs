@@ -4,3 +4,4 @@ ollama
 qdrant-client
 rank-bm25
 pytest
+python-frontmatter

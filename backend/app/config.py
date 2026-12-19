@@ -10,6 +10,9 @@ LLM_NUM_CTX = 8192
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAW_DOCS_DIR = PROJECT_ROOT / "data" / "raw"
 VECTOR_DB_PATH = str(PROJECT_ROOT / "data" / "qdrant")
+PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+CHILDREN_FILE = PROCESSED_DIR / "children.jsonl"
+PARENTS_FILE = PROCESSED_DIR / "parents.jsonl"
 
 VERSIONS = ["1.36", "1.37"]
 SECTIONS = ["concepts", "tasks", "tutorials"]
@@ -20,3 +23,10 @@ DOC_BASE_URLS = {
 }
 
 MIN_CHARS = 200   # skip pages with almost no text
+
+CHILD_TARGET_CHARS = 1200
+CHILD_MAX_CHARS = 1800
+MIN_CHILD_CHARS = 250
+CODE_BLOCK_MAX_CHARS = 3000
+PARENT_MAX_CHARS = 4800
+OVERLAP_CHARS = 150

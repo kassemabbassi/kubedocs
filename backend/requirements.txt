@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+ollama
+qdrant-client
+rank-bm25
+pytest

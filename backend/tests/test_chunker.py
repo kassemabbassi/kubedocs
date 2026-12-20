@@ -1,4 +1,10 @@
-from app.ingestion.chunker import clean_heading, slugify, split_into_sections
+from app.ingestion.chunker import (
+    clean_heading,
+    has_fence,
+    slugify,
+    split_into_blocks,
+    split_into_sections,
+)
 from app.schemas import Document
 
 
@@ -161,3 +167,183 @@ def test_unclosed_fence_keeps_rest_of_page_as_body() -> None:
     assert len(sections) == 1
     assert sections[0].title == "Heading"
     assert "# still code" in sections[0].body
+
+
+def test_splits_paragraphs_at_blank_lines_only() -> None:
+    """Split paragraphs at blank lines while keeping adjacent lines together."""
+    blocks = split_into_blocks("First line.\nSecond line.\n\nNext paragraph.")
+
+    assert [(block.kind, block.text) for block in blocks] == [
+        ("paragraph", "First line.\nSecond line."),
+        ("paragraph", "Next paragraph."),
+    ]
+
+
+def test_bullet_list_includes_nested_and_lazy_lines() -> None:
+    """Keep nested items and a wrapped lazy line in one list block."""
+    blocks = split_into_blocks("- first\n  - nested\nwrapped continuation\n\nAfter list.")
+
+    assert blocks[0].kind == "list"
+    assert blocks[0].text == "- first\n  - nested\nwrapped continuation"
+    assert blocks[1].text == "After list."
+
+
+def test_loose_numbered_list_stays_together() -> None:
+    """Keep numbered list items together across blank lines."""
+    blocks = split_into_blocks("1. first\n\n2. second")
+
+    assert len(blocks) == 1
+    assert blocks[0].kind == "list"
+    assert blocks[0].text == "1. first\n\n2. second"
+
+
+def test_list_keeps_indented_fence_and_its_blank_lines() -> None:
+    """Keep an indented fenced code block inside its list item."""
+    blocks = split_into_blocks("- item\n  ```yaml\n\n    nested: value\n  ```\n\nAfter.")
+
+    assert [block.kind for block in blocks] == ["list", "paragraph"]
+    assert blocks[0].has_code
+    assert "  ```yaml\n\n    nested: value\n  ```" in blocks[0].text
+
+
+def test_code_fences_of_different_styles_are_single_code_blocks() -> None:
+    """Recognize hash text, blank lines, tildes, and longer backtick fences as code."""
+    bodies = [
+        "```bash\n# comment\n\nprint('ok')\n```",
+        "~~~bash\n# comment\n~~~",
+        "````text\n```\n# still code\n````",
+    ]
+
+    for body in bodies:
+        blocks = split_into_blocks(body)
+        assert len(blocks) == 1
+        assert blocks[0].kind == "code"
+        assert blocks[0].has_code
+
+
+def test_fence_after_paragraph_starts_another_block_without_blank_line() -> None:
+    """Start code as a new block when a fence follows a paragraph directly."""
+    blocks = split_into_blocks("Run this:\n```bash\nrun\n```")
+
+    assert [block.kind for block in blocks] == ["code"]
+    assert blocks[0].text.startswith("Run this:\n\n```bash")
+
+
+def test_markdown_table_and_plain_pipe_line_are_classified() -> None:
+    """Classify a Markdown table but keep an unconfirmed pipe line in a paragraph."""
+    table_blocks = split_into_blocks("| Name | Value |\n|---|:--:|\n| A | B |")
+    plain_blocks = split_into_blocks("| this is not a table\ncontinued text")
+
+    assert len(table_blocks) == 1
+    assert table_blocks[0].kind == "table"
+    assert len(plain_blocks) == 1
+    assert plain_blocks[0].kind == "paragraph"
+
+
+def test_html_table_keeps_blank_lines_until_closing_tag() -> None:
+    """Keep an HTML table together across blank lines."""
+    blocks = split_into_blocks("<table>\n<tr><td>A</td></tr>\n\n</table>\nAfter.")
+
+    assert [block.kind for block in blocks] == ["table", "paragraph"]
+    assert blocks[0].text == "<table>\n<tr><td>A</td></tr>\n\n</table>"
+
+
+def test_attachment_merges_introduction_with_code_list_and_table() -> None:
+    """Attach colon introductions to a following code block, list, or table."""
+    examples = [
+        ("Run the command:\n\n```bash\nrun\n```", "code", True),
+        ("Choose one:\n\n- first\n- second", "list", False),
+        ("The values are:\n\n| A | B |\n|---|---|\n| 1 | 2 |", "table", False),
+    ]
+
+    for body, kind, has_code in examples:
+        blocks = split_into_blocks(body)
+        assert len(blocks) == 1
+        assert blocks[0].kind == kind
+        assert blocks[0].has_code is has_code
+        assert "\n\n" in blocks[0].text
+
+
+def test_long_colon_ending_intro_is_not_attached() -> None:
+    """Leave introductions longer than 500 characters as paragraphs."""
+    intro = ("a" * 501) + ":"
+
+    blocks = split_into_blocks(intro + "\n\n```bash\nrun\n```")
+
+    assert [block.kind for block in blocks] == ["paragraph", "code"]
+
+
+def test_separate_run_introductions_attach_to_separate_code_blocks() -> None:
+    """Attach each short introduction to its own following code block."""
+    blocks = split_into_blocks(
+        "Run:\n\n```bash\nfirst\n```\n\nThen run:\n\n```bash\nsecond\n```"
+    )
+
+    assert len(blocks) == 2
+    assert all(block.kind == "code" and block.has_code for block in blocks)
+    assert ["Run:" in block.text for block in blocks] == [True, False]
+    assert "Then run:" in blocks[1].text
+
+
+def test_list_colon_intro_attaches_to_nonindented_fence() -> None:
+    """Attach a colon-ending list item to the following top-level code fence."""
+    blocks = split_into_blocks("- Run this:\n\n```bash\nrun\n```")
+
+    assert len(blocks) == 1
+    assert blocks[0].kind == "code"
+    assert blocks[0].has_code
+    assert blocks[0].text.startswith("- Run this:")
+
+
+def test_code_indentation_is_preserved() -> None:
+    """Preserve nested YAML indentation inside a code block exactly."""
+    body = "```yaml\nroot:\n  child:\n    value: yes\n```"
+
+    blocks = split_into_blocks(body)
+
+    assert blocks[0].text == body
+
+
+def test_unclosed_fence_consumes_rest_of_body() -> None:
+    """Keep all remaining lines in a code block when its fence is unclosed."""
+    blocks = split_into_blocks("Before.\n\n```yaml\n# still code\n\n  value: yes")
+
+    assert [block.kind for block in blocks] == ["paragraph", "code"]
+    assert blocks[1].text.endswith("  value: yes")
+    assert blocks[1].has_code
+
+
+def test_empty_and_blank_bodies_return_no_blocks() -> None:
+    """Return no blocks for empty or whitespace-only input."""
+    assert split_into_blocks("") == []
+    assert split_into_blocks(" \n\t\n") == []
+
+
+def test_block_splitting_preserves_all_nonblank_lines() -> None:
+    """Preserve every nonblank source line and its trailing-whitespace-trimmed text."""
+    samples = [
+        "First paragraph.\ncontinued.\n\nSecond paragraph.",
+        "Intro:\n\n- first\n\n- second\n\nAfter.",
+        "Text before.\n<table>\n\n<tr>\n<td>x</td>\n</tr>\n</table>\nAfter.",
+        "```yaml\nroot:\n  child: value\n\n  last: true\n```\n\nDone.",
+    ]
+
+    for body in samples:
+        blocks = split_into_blocks(body)
+        source_lines = [
+            line.rstrip() for line in body.splitlines() if line.strip()
+        ]
+        rebuilt_lines = [
+            line.rstrip()
+            for block in blocks
+            for line in block.text.splitlines()
+            if line.strip()
+        ]
+        assert rebuilt_lines == source_lines
+
+
+def test_has_fence_detects_only_fence_openers() -> None:
+    """Detect a backtick or tilde fence opener in text."""
+    assert has_fence("text\n  ```yaml\nvalue: yes")
+    assert has_fence("~~~\ncode")
+    assert not has_fence("plain text with ``` inline")

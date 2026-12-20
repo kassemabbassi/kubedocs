@@ -13,6 +13,8 @@ VECTOR_DB_PATH = str(PROJECT_ROOT / "data" / "qdrant")
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 CHILDREN_FILE = PROCESSED_DIR / "children.jsonl"
 PARENTS_FILE = PROCESSED_DIR / "parents.jsonl"
+MANIFEST_FILE = PROCESSED_DIR / "manifest.json"
+CHUNKING_VERSION = "v1"
 
 VERSIONS = ["1.36", "1.37"]
 SECTIONS = ["concepts", "tasks", "tutorials"]

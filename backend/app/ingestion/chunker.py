@@ -35,6 +35,8 @@ HTML_ROW_OPEN_RE = re.compile(r"<tr\b", re.IGNORECASE)
 HTML_ROW_CLOSE_RE = re.compile(r"</tr\s*>", re.IGNORECASE)
 SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?= [A-Z]|\n)")
 WHITESPACE_RE = re.compile(r"\s+")
+NUMBERED_LIST_MARKER_RE = re.compile(r"(?m)^[ \t]*\d+\.[ \t]*")
+ARTIFACT_CHARS_RE = re.compile(r"[\s*+\-#_>|`]+")
 
 
 @dataclass
@@ -1248,13 +1250,25 @@ def is_label_only(text: str, has_code: bool) -> bool:
     return len(content_tokens) < MIN_CONTENT_WORDS
 
 
+def is_artifact(text: str) -> bool:
+    """Return whether text contains only Markdown markers and punctuation."""
+    without_numbered_markers = NUMBERED_LIST_MARKER_RE.sub("", text)
+    remaining = ARTIFACT_CHARS_RE.sub("", without_numbered_markers)
+    return not any(character.isalnum() for character in remaining)
+
+
 def absorb_label_chunks(
     drafts: list[ChunkDraft],
 ) -> tuple[list[ChunkDraft], list[ChunkDraft]]:
-    """Merge label-only drafts into same-section neighbors when they fit."""
-    pending = [(draft, [draft]) for draft in drafts]
-    kept: list[tuple[ChunkDraft, list[ChunkDraft]]] = []
+    """Drop artifacts, then merge short labels into same-section neighbors."""
     dropped: list[ChunkDraft] = []
+    pending: list[tuple[ChunkDraft, list[ChunkDraft]]] = []
+    for draft in drafts:
+        if is_artifact(draft.text):
+            dropped.append(draft)
+        else:
+            pending.append((draft, [draft]))
+    kept: list[tuple[ChunkDraft, list[ChunkDraft]]] = []
     index = 0
 
     while index < len(pending):
@@ -1308,19 +1322,6 @@ def absorb_label_chunks(
                 else:
                     kept[previous_index] = (merged_draft, merged_origins)
                 continue
-
-        other_drafts_in_section = any(
-            other_index != index
-            and other_draft.section_order == draft.section_order
-            for other_index, (other_draft, _) in enumerate(pending)
-        ) or any(
-            other_draft.section_order == draft.section_order
-            for other_draft, _ in kept
-        )
-        if not other_drafts_in_section:
-            dropped.extend(origins)
-            del pending[index]
-            continue
 
         kept.append((draft, origins))
         index += 1

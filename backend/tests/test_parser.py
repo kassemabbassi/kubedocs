@@ -66,6 +66,128 @@ def test_glossary_definition_uses_prepend_text(tmp_path):
     assert out == "In Kubernetes, a Secret is an object that"
 
 
+def test_codelang_tab_becomes_fenced_yaml_without_changing_indentation(tmp_path):
+    raw = """{{% tab codelang="yaml"
+name="Linux node" %}}
+
+  apiVersion: v1
+    metadata:
+      name: example
+  # comment
+
+{{% /tab %}}"""
+
+    out = clean_markdown(raw, tmp_path)
+
+    assert out == (
+        "**Linux node**\n\n"
+        "```yaml\n"
+        "  apiVersion: v1\n"
+        "    metadata:\n"
+        "      name: example\n"
+        "  # comment\n"
+        "```"
+    )
+    assert "{{" not in out
+
+
+def test_codelang_tab_uses_a_longer_fence_than_its_backticks(tmp_path):
+    raw = '{{< tab name="Shell" codelang="bash" >}}\necho "```"\n{{< /tab >}}'
+
+    out = clean_markdown(raw, tmp_path)
+
+    assert out == '**Shell**\n\n````bash\necho "```"\n````'
+    assert "{{" not in out
+
+
+def test_tab_without_codelang_keeps_its_existing_behavior(tmp_path):
+    raw = '{{< tab name="Plain" >}}\n\nPlain text.\n{{< /tab >}}'
+
+    out = clean_markdown(raw, tmp_path)
+
+    assert out == "**Plain**\n\nPlain text."
+    assert "{{" not in out
+
+
+def test_highlight_shortcode_becomes_a_fenced_code_block(tmp_path):
+    raw = 'A query: {{< highlight promql "hl_inline=true" >}}sum(up){{< /highlight >}} is useful.'
+
+    out = clean_markdown(raw, tmp_path)
+
+    assert "```promql\nsum(up)\n```" in out
+    assert "{{" not in out
+
+
+def test_glossary_short_definition_is_lowercased_after_prepend(tmp_path):
+    glossary_root = tmp_path / "glossary"
+    glossary_root.mkdir()
+    (glossary_root / "secret.md").write_text(
+        "---\nshort_description: A Secret is a named object.\n---\n"
+        "Full definition.\n",
+        encoding="utf-8",
+    )
+
+    out = clean_markdown(
+        '{{< glossary_definition term_id="secret" prepend="In Kubernetes, " >}}',
+        tmp_path,
+        glossary_root=glossary_root,
+    )
+
+    assert out == "In Kubernetes, a Secret is a named object."
+    assert "{{" not in out
+
+
+def test_glossary_short_definition_preserves_acronym_case(tmp_path):
+    glossary_root = tmp_path / "glossary"
+    glossary_root.mkdir()
+    (glossary_root / "api.md").write_text(
+        "---\nshort_description: API server component.\n---\n",
+        encoding="utf-8",
+    )
+
+    out = clean_markdown(
+        '{{< glossary_definition term_id="api" prepend="An " >}}',
+        tmp_path,
+        glossary_root=glossary_root,
+    )
+
+    assert out == "An API server component."
+    assert "{{" not in out
+
+
+def test_glossary_all_definition_cleans_body_with_same_parser(tmp_path):
+    glossary_root = tmp_path / "glossary"
+    glossary_root.mkdir()
+    (glossary_root / "term.md").write_text(
+        "---\nshort_description: Short form.\n---\n"
+        'Full {{< glossary_tooltip text="definition" term_id="term" >}}.\n',
+        encoding="utf-8",
+    )
+
+    out = clean_markdown(
+        '{{< glossary_definition term_id="term" length="all" prepend="Meaning:" >}}',
+        tmp_path,
+        glossary_root=glossary_root,
+    )
+
+    assert out == "Meaning: full definition."
+    assert "{{" not in out
+
+
+def test_missing_glossary_file_returns_only_prepend(tmp_path):
+    glossary_root = tmp_path / "glossary"
+    glossary_root.mkdir()
+
+    out = clean_markdown(
+        '{{< glossary_definition term_id="missing" prepend="Prefix" >}}',
+        tmp_path,
+        glossary_root=glossary_root,
+    )
+
+    assert out == "Prefix"
+    assert "{{" not in out
+
+
 def test_mermaid_becomes_mermaid_code_block(tmp_path):
     raw = """{{< mermaid >}}
 graph TD;

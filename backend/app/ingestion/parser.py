@@ -15,6 +15,25 @@ HEADINGS = {
 }
 LANGUAGES = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".sh": "bash", ".go": "go"}
 SHORTCODE = r"\{\{[%<].*?\}\}"
+TAB_BLOCK_RE = re.compile(
+    r"(?P<opening>\{\{[%<]\s*tab\b.*?[%>]\}\})"
+    r"(?P<content>.*?)\{\{[%<]\s*/tab\s*[%>]\}\}",
+    re.DOTALL,
+)
+HIGHLIGHT_BLOCK_RE = re.compile(
+    r"(?P<opening>\{\{[%<]\s*highlight\b.*?[%>]\}\})"
+    r"(?P<content>.*?)\{\{[%<]\s*/highlight\s*[%>]\}\}",
+    re.DOTALL,
+)
+HIGHLIGHT_LANGUAGE_RE = re.compile(
+    r"\{\{[%<]\s*highlight\s+([^\s%>]+)",
+)
+GLOSSARY_DEFINITION_RE = re.compile(
+    r"\{\{[%<]\s*glossary_definition\b.*?[%>]\}\}",
+    re.DOTALL,
+)
+BACKTICK_RUN_RE = re.compile(r"`+")
+DEFINITION_WORD_RE = re.compile(r"\w+")
 
 
 def _attr(shortcode: str, name: str) -> str:
@@ -23,7 +42,86 @@ def _attr(shortcode: str, name: str) -> str:
     return match.group(1) if match else ""
 
 
-def clean_markdown(text: str, examples_root: Path, version: str = "") -> str:
+def _strip_blank_edges(text: str) -> str:
+    """Remove only blank lines at the edges of code content."""
+    lines = text.splitlines()
+    start = 0
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
+def _fenced_code(content: str, language: str) -> str:
+    """Render code with a fence longer than every backtick run inside it."""
+    code = _strip_blank_edges(content)
+    longest_run = max(
+        (len(match.group()) for match in BACKTICK_RUN_RE.finditer(code)),
+        default=0,
+    )
+    fence = "`" * max(3, longest_run + 1)
+    return f"{fence}{language}\n{code}\n{fence}"
+
+
+def _lower_definition_start(definition: str) -> str:
+    """Lowercase the first letter unless the first word contains an acronym."""
+    word_match = DEFINITION_WORD_RE.search(definition)
+    if not word_match:
+        return definition
+    word_letters = [
+        character for character in word_match.group() if character.isalpha()
+    ]
+    if any(character.isupper() for character in word_letters[1:]):
+        return definition
+    index = next(
+        (index for index, character in enumerate(definition) if character.isalpha()),
+        None,
+    )
+    if index is None:
+        return definition
+    return definition[:index] + definition[index].lower() + definition[index + 1:]
+
+
+def _glossary_definition(
+    shortcode: str,
+    examples_root: Path,
+    version: str,
+    glossary_root: Path | None,
+) -> str:
+    """Resolve a glossary definition or retain its supplied prepend text."""
+    prepend = _attr(shortcode, "prepend")
+    term_id = _attr(shortcode, "term_id")
+    if glossary_root is None or not term_id:
+        return prepend
+    glossary_path = glossary_root / f"{term_id}.md"
+    if not glossary_path.is_file():
+        return prepend
+
+    post = frontmatter.load(glossary_path)
+    if _attr(shortcode, "length") == "all":
+        definition = clean_markdown(
+            post.content,
+            examples_root,
+            version,
+            glossary_root,
+        )
+    else:
+        definition = str(post.metadata.get("short_description") or "").strip()
+    if prepend:
+        definition = _lower_definition_start(definition)
+        if definition and not prepend[-1].isspace() and not definition[0].isspace():
+            return f"{prepend} {definition}"
+    return prepend + definition
+
+
+def clean_markdown(
+    text: str,
+    examples_root: Path,
+    version: str = "",
+    glossary_root: Path | None = None,
+) -> str:
     # 1. HTML comments
     text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
 
@@ -74,12 +172,16 @@ def clean_markdown(text: str, examples_root: Path, version: str = "") -> str:
         flags=re.DOTALL,
     )
 
-    # Glossary definitions -> supplied prepend text only; full definitions are generated externally
+    # Glossary definitions -> their local short or full definition
     text = re.sub(
-        r"\{\{[%<]\s*glossary_definition\b.*?\}\}",
-        lambda m: _attr(m[0], "prepend"),
+        GLOSSARY_DEFINITION_RE,
+        lambda match: _glossary_definition(
+            match[0],
+            examples_root,
+            version,
+            glossary_root,
+        ),
         text,
-        flags=re.DOTALL,
     )
 
     # Figures -> useful alt text or caption
@@ -137,7 +239,27 @@ def clean_markdown(text: str, examples_root: Path, version: str = "") -> str:
         flags=re.DOTALL,
     )
 
-    # 7. tabs -> bold tab name
+    # 7. code tabs and highlight shortcodes -> fenced code blocks
+    def replace_code_tab(match: re.Match[str]) -> str:
+        opening = match.group("opening")
+        language = _attr(opening, "codelang")
+        if not language:
+            return match.group(0)
+        code = _fenced_code(match.group("content"), language)
+        name = _attr(opening, "name")
+        return f"**{name}**\n\n{code}" if name else code
+
+    text = TAB_BLOCK_RE.sub(replace_code_tab, text)
+
+    def replace_highlight(match: re.Match[str]) -> str:
+        language_match = HIGHLIGHT_LANGUAGE_RE.match(match.group("opening"))
+        if not language_match:
+            return match.group(0)
+        return f"\n\n{_fenced_code(match.group('content'), language_match.group(1))}\n\n"
+
+    text = HIGHLIGHT_BLOCK_RE.sub(replace_highlight, text)
+
+    # Tabs without codelang retain the existing bold-label behavior.
     text = re.sub(
         r"\{\{[%<]\s*tab\b.*?\}\}",
         lambda m: f"**{_attr(m[0], 'name')}**" if _attr(m[0], "name") else "",
@@ -167,12 +289,23 @@ def build_url(version: str, rel_path: Path) -> str:
     return f"{DOC_BASE_URLS[version]}/docs/{'/'.join(parts)}/"
 
 
-def parse_file(path: Path, docs_root: Path, examples_root: Path, version: str) -> Document | None:
+def parse_file(
+    path: Path,
+    docs_root: Path,
+    examples_root: Path,
+    version: str,
+    glossary_root: Path | None = None,
+) -> Document | None:
     post = frontmatter.load(path)
     if post.metadata.get("headless"):          # include-only files, not real pages
         return None
 
-    text = clean_markdown(post.content, examples_root, version)
+    text = clean_markdown(
+        post.content,
+        examples_root,
+        version,
+        glossary_root,
+    )
     if len(text) < MIN_CHARS:
         return None
 

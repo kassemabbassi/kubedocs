@@ -19,6 +19,7 @@ from app.ingestion.chunker import (
     group_children_into_parents,
     hard_split,
     has_fence,
+    is_artifact,
     is_label_only,
     make_chunks,
     make_embed_text,
@@ -35,6 +36,7 @@ from app.ingestion.chunker import (
     split_paragraph,
     split_table,
 )
+from app.ingestion.parser import clean_markdown
 from app.schemas import Chunk, Document, Parent
 
 
@@ -98,6 +100,24 @@ def test_indented_fence_inside_list_is_respected() -> None:
     assert [section.level for section in sections] == [0, 1]
     assert sections[1].title == "Heading"
     assert "# comment" in sections[0].body
+
+
+def test_yaml_comment_inside_cleaned_tab_fence_is_not_a_section(tmp_path) -> None:
+    """Keep heading-like YAML comments inside code tabs in the introduction."""
+    raw = (
+        '{{< tab name="Linux" codelang="yaml" >}}\n'
+        "kind: Pod\n"
+        "# comment, not a heading\n"
+        "{{< /tab >}}\n\n"
+        "# Actual heading\n"
+        "Node components run on every node."
+    )
+    cleaned = clean_markdown(raw, tmp_path)
+
+    sections = split_into_sections(make_document(cleaned))
+
+    assert [section.title for section in sections] == ["Page title", "Actual heading"]
+    assert "# comment, not a heading" in sections[0].body
 
 
 def test_introduction_is_kept_only_when_nonblank() -> None:
@@ -1063,7 +1083,7 @@ def test_absorb_label_at_section_end_into_previous_draft() -> None:
 
 
 def test_absorb_label_never_crosses_sections() -> None:
-    """Drop a lone label rather than merging it into another section."""
+    """Keep a standalone label rather than merging it across sections."""
     drafts = [
         ChunkDraft(0, "Pods", False),
         ChunkDraft(1, "Node components run on every node.", False),
@@ -1071,18 +1091,32 @@ def test_absorb_label_never_crosses_sections() -> None:
 
     kept, dropped = absorb_label_chunks(drafts)
 
-    assert kept == [drafts[1]]
-    assert dropped == [drafts[0]]
+    assert kept == drafts
+    assert dropped == []
 
 
-def test_absorb_lone_label_reports_it_as_dropped() -> None:
-    """Return a lone label in the dropped drafts list."""
+def test_absorb_lone_label_is_kept() -> None:
+    """Keep a standalone label because it is real content."""
     label = ChunkDraft(3, "[Pods](/docs/pods/)", False)
 
     kept, dropped = absorb_label_chunks([label])
 
-    assert kept == []
-    assert dropped == [label]
+    assert kept == [label]
+    assert dropped == []
+
+
+@pytest.mark.parametrize("text", ["*  ", "#", "---\n#", "-  \n\n- ", "1."])
+def test_artifact_drafts_are_dropped_even_when_neighbors_exist(text: str) -> None:
+    """Drop drafts containing only Markdown artifacts regardless of neighbors."""
+    artifact = ChunkDraft(0, text, False)
+    before = ChunkDraft(0, "Node components run on every node.", False)
+    after = ChunkDraft(0, "Kubernetes schedules workloads across nodes.", False)
+
+    kept, dropped = absorb_label_chunks([before, artifact, after])
+
+    assert is_artifact(text)
+    assert kept == [before, after]
+    assert dropped == [artifact]
 
 
 def test_absorb_consecutive_labels_cascades_in_order() -> None:
@@ -1205,16 +1239,16 @@ def test_chunk_document_keeps_parent_child_links_after_absorption() -> None:
     assert dropped == []
 
 
-def test_chunk_document_returns_dropped_labels() -> None:
-    """Expose standalone dropped labels through the optional output list."""
+def test_chunk_document_keeps_standalone_label() -> None:
+    """Retain standalone label content instead of returning it as dropped."""
     doc = make_document("# Pods\nKubelet")
     dropped: list[ChunkDraft] = []
 
     chunks, parents = chunker.chunk_document(doc, dropped_out=dropped)
 
-    assert chunks == []
-    assert parents == []
-    assert [draft.text for draft in dropped] == ["Kubelet"]
+    assert [chunk.text for chunk in chunks] == ["Kubelet"]
+    assert parents
+    assert dropped == []
 
 
 def test_final_chunks_have_text_and_heading_paths() -> None:

@@ -21,6 +21,7 @@ from app.ingestion.chunker import (
     detect_matching_closing_fence,
     detect_opening_fence,
     draft_chunks,
+    is_artifact,
     is_label_only,
     group_by_top_level,
     pack_units,
@@ -206,6 +207,11 @@ def stripped_nonblank_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
+def contains_letter_or_digit(text: str) -> bool:
+    """Return whether text contains a letter or digit."""
+    return any(character.isalnum() for character in text)
+
+
 def print_parent_report(records: list[FinalDocumentRecord]) -> None:
     """Report parent statistics and invariants from final pipeline records."""
     page_parent_counts: list[int] = []
@@ -293,17 +299,15 @@ def print_parent_report(records: list[FinalDocumentRecord]) -> None:
                 stripped_nonblank_lines(draft.text)
             )
         for section in sections:
-            missing_section_line = None
             for line in stripped_nonblank_lines(section.body):
+                if not contains_letter_or_digit(line):
+                    continue
                 if line in all_parent_lines:
                     continue
                 if line in dropped_lines_by_section.get(section.order, set()):
                     section_lines_missing_due_to_drops += 1
-                elif missing_section_line is None:
-                    missing_section_line = line
-            if missing_section_line is not None:
                 section_missing_lines.append(
-                    (doc.doc_id, section.heading_path, missing_section_line)
+                    (doc.doc_id, section.heading_path, line)
                 )
 
         for top_level_group in group_by_top_level(sections):
@@ -358,13 +362,13 @@ def print_parent_report(records: list[FinalDocumentRecord]) -> None:
     for doc_id, heading_path, line in children_missing_lines[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
     print(
-        "Section body lines missing from parents (excluding dropped labels): "
+        "Section body lines missing from parents: "
         f"{len(section_missing_lines)}"
     )
     for doc_id, heading_path, line in section_missing_lines[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
     print(
-        "Section lines absent because label drafts were dropped: "
+        "Section lines absent because artifact drafts were dropped: "
         f"{section_lines_missing_due_to_drops}"
     )
     print(
@@ -501,6 +505,16 @@ def print_final_chunk_report(
 
     section_line_failures: list[tuple[str, list[str], str]] = []
     missing_dropped_lines = 0
+    version_137_dropped = [
+        (doc, draft, heading_path)
+        for doc, draft, heading_path in dropped_labels
+        if doc.version == "1.37"
+    ]
+    invalid_dropped_artifacts = [
+        (doc, draft, heading_path)
+        for doc, draft, heading_path in version_137_dropped
+        if not is_artifact(draft.text)
+    ]
     for doc, sections, _, parents, dropped in records:
         parent_lines = {
             line
@@ -514,14 +528,15 @@ def print_final_chunk_report(
             )
         for section in sections:
             for line in stripped_nonblank_lines(section.body):
+                if not contains_letter_or_digit(line):
+                    continue
                 if line in parent_lines:
                     continue
                 if line in dropped_lines_by_section.get(section.order, set()):
                     missing_dropped_lines += 1
-                else:
-                    section_line_failures.append(
-                        (doc.doc_id, section.heading_path, line)
-                    )
+                section_line_failures.append(
+                    (doc.doc_id, section.heading_path, line)
+                )
 
     content_types = ("concept", "task", "tutorial", "index", "unknown")
     known_content_types = set(content_types[:-1])
@@ -551,11 +566,9 @@ def print_final_chunk_report(
     print(f"Label-only drafts absorbed: {len(absorbed_labels)}")
     for doc, draft, heading_path in absorbed_labels[:5]:
         print(f"  {doc.doc_id} | {heading_path} | {draft.text!r}")
-    version_137_dropped_labels = [
-        entry for entry in dropped_labels if entry[0].version == "1.37"
-    ]
-    print("Dropped label-only drafts (version 1.37):")
-    for doc, draft, heading_path in version_137_dropped_labels:
+    print(f"Dropped drafts that are not artifacts (version 1.37): {len(invalid_dropped_artifacts)}")
+    print(f"Dropped artifact drafts (version 1.37): {len(version_137_dropped)}")
+    for doc, draft, heading_path in version_137_dropped:
         print(f"{doc.doc_id} | {heading_path} | {draft.text!r}")
     print(f"Duplicate chunk_id values: {duplicate_chunk_ids}")
     print(f"Duplicate parent_id values: {duplicate_parent_ids}")
@@ -577,7 +590,7 @@ def print_final_chunk_report(
     print(f"Section body lines missing from parents: {len(section_line_failures)}")
     for doc_id, heading_path, line in section_line_failures[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
-    print(f"Missing section lines belonging to dropped labels: {missing_dropped_lines}")
+    print(f"Missing section lines belonging to dropped artifacts: {missing_dropped_lines}")
     print("Content type distribution:")
     for content_type, count in content_type_counts.items():
         print(f"  {content_type}: {count}")
@@ -759,6 +772,35 @@ def main() -> None:
             dropped_labels.append((doc, draft, section.heading_path))
         final_records.append((doc, sections, chunks, parents, dropped))
 
+    suspicious_headings = [
+        (doc, section)
+        for doc, section in all_sections
+        if section.title.endswith(".") or len(section.title.split()) > 12
+    ]
+    print(f"\nSuspicious headings: {len(suspicious_headings)}")
+    for doc, section in suspicious_headings[:10]:
+        print(f"  {doc.doc_id} | {section.title}")
+
+    sections_by_doc_id = {
+        doc.doc_id: sections for doc, sections in document_sections
+    }
+    for doc_id in (
+        "1.37/concepts/storage/volumes.md",
+        "1.37/tasks/administer-cluster/encrypt-data.md",
+    ):
+        print(f"\nHeading paths for {doc_id}:")
+        for section in sections_by_doc_id.get(doc_id, []):
+            print(f"  {section.heading_path}")
+
+    documents_by_id = {doc.doc_id: doc for doc in documents}
+    for doc_id in (
+        "1.37/tasks/administer-cluster/configure-upgrade-etcd.md",
+        "1.37/tasks/administer-cluster/controller-manager-leader-migration.md",
+    ):
+        print(f"\nFirst 400 characters of {doc_id}:")
+        doc = documents_by_id.get(doc_id)
+        print(doc.text[:400] if doc else "(document not found)")
+
     chunk_entries: list[tuple[Document, Section, Chunk]] = []
     empty_sections = 0
     split_counts = {kind: 0 for kind in ("paragraph", "list", "table", "code")}
@@ -882,7 +924,7 @@ def main() -> None:
     print(f"Sections with missing nonblank lines: {len(coverage_failures)}")
     for doc_id, heading_path, line in coverage_failures[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
-    print(f"Section lines missing because their label draft was dropped: {missing_dropped_lines}")
+    print(f"Section lines missing because an artifact draft was dropped: {missing_dropped_lines}")
 
     tiny_percentage = (len(tiny_chunks) / len(chunk_entries) * 100) if chunk_entries else 0
     print(

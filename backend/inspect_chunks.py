@@ -8,6 +8,7 @@ from app.config import (
     CODE_BLOCK_MAX_CHARS,
     HARD_MAX_CHARS,
     MIN_CHILD_CHARS,
+    PARENT_MAX_CHARS,
 )
 from app.ingestion.chunker import (
     Block,
@@ -15,14 +16,20 @@ from app.ingestion.chunker import (
     Section,
     detect_matching_closing_fence,
     detect_opening_fence,
+    build_parents,
+    draft_chunks,
     draft_chunks_for_section,
+    group_by_top_level,
+    group_children_into_parents,
     pack_units,
+    render_sections,
     split_into_blocks,
     split_oversized,
     split_into_sections,
+    split_group,
 )
 from app.ingestion.loader import load_documents
-from app.schemas import Document
+from app.schemas import Document, Parent
 
 LIST_MARKER_RE = re.compile(r"^(?: {0,3}(?:[-*+]|\d+[.)])|[ \t]+(?:[-*+]|\d+[.)])) ")
 ANY_LIST_MARKER_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)]) ")
@@ -182,6 +189,231 @@ def print_chunk_outlier(
     print(f"  longest line: {max(map(len, draft.text.splitlines()), default=0)} characters")
     if include_preview:
         print(f"  first 200 characters: {draft.text[:200]!r}")
+
+
+def stripped_nonblank_lines(text: str) -> list[str]:
+    """Return nonblank lines stripped at both ends."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def print_parent_report(
+    document_sections: list[tuple[Document, list[Section]]],
+) -> None:
+    """Build and report parent records and their child-draft links."""
+    page_parent_counts: list[int] = []
+    parent_child_counts: list[int] = []
+    parent_lengths: list[int] = []
+    parent_entries: list[tuple[Document, Parent, list[int], list[ChunkDraft]]] = []
+    oversized_sections: list[tuple[Document, Section, list[Parent]]] = []
+    parents_from_split_groups = 0
+    drafts_without_parent = 0
+    children_missing_lines: list[tuple[str, list[str], str]] = []
+    section_missing_lines: list[tuple[str, list[str], str]] = []
+    no_context_children = 0
+    total_children = 0
+    parent_limit_failures = 0
+    parents_without_children = 0
+
+    for doc, sections in document_sections:
+        drafts = draft_chunks(sections)
+        parents, draft_parent_indexes = build_parents(doc, sections, drafts)
+        page_parent_counts.append(len(parents))
+        children_by_parent = [0] * len(parents)
+        draft_indexes_by_parent = [[] for _ in parents]
+        section_by_order = {section.order: section for section in sections}
+        draft_indexes_by_section: dict[int, list[int]] = {}
+        for draft_index, draft in enumerate(drafts):
+            draft_indexes_by_section.setdefault(draft.section_order, []).append(
+                draft_index
+            )
+            parent_index = (
+                draft_parent_indexes[draft_index]
+                if draft_index < len(draft_parent_indexes)
+                else -1
+            )
+            if not 0 <= parent_index < len(parents):
+                drafts_without_parent += 1
+                continue
+
+            children_by_parent[parent_index] += 1
+            draft_indexes_by_parent[parent_index].append(draft_index)
+            total_children += 1
+            parent_lines = set(stripped_nonblank_lines(parents[parent_index].text))
+            missing_child_line = next(
+                (
+                    line
+                    for line in stripped_nonblank_lines(draft.text)
+                    if line not in parent_lines
+                ),
+                None,
+            )
+            if missing_child_line is not None:
+                section = section_by_order[draft.section_order]
+                children_missing_lines.append(
+                    (doc.doc_id, section.heading_path, missing_child_line)
+                )
+            if len(parents[parent_index].text) <= 1.1 * len(draft.text):
+                no_context_children += 1
+
+        parent_child_counts.extend(children_by_parent)
+        parent_lengths.extend(len(parent.text) for parent in parents)
+        parent_limit_failures += sum(
+            len(parent.text) > PARENT_MAX_CHARS for parent in parents
+        )
+        parents_without_children += sum(count == 0 for count in children_by_parent)
+        parent_entries.extend(
+            (doc, parent, draft_indexes_by_parent[parent_index], drafts)
+            for parent_index, parent in enumerate(parents)
+        )
+
+        for section in sections:
+            linked_parent_indexes = {
+                draft_parent_indexes[draft_index]
+                for draft_index in draft_indexes_by_section.get(section.order, [])
+                if draft_index < len(draft_parent_indexes)
+                and 0 <= draft_parent_indexes[draft_index] < len(parents)
+            }
+            parent_lines = {
+                line
+                for parent_index in linked_parent_indexes
+                for line in stripped_nonblank_lines(parents[parent_index].text)
+            }
+            missing_section_line = next(
+                (
+                    line
+                    for line in stripped_nonblank_lines(section.body)
+                    if line not in parent_lines
+                ),
+                None,
+            )
+            if missing_section_line is not None:
+                section_missing_lines.append(
+                    (doc.doc_id, section.heading_path, missing_section_line)
+                )
+
+        parent_cursor = 0
+        for top_level_group in group_by_top_level(sections):
+            parts = split_group(top_level_group)
+            split_group_was_split = len(parts) > 1
+            for part in parts:
+                owned_draft_indexes = [
+                    draft_index
+                    for section in part
+                    for draft_index in draft_indexes_by_section.get(section.order, [])
+                ]
+                if not owned_draft_indexes:
+                    continue
+                is_oversized_section = (
+                    len(part) == 1
+                    and len(render_sections(part)) > PARENT_MAX_CHARS
+                )
+                if is_oversized_section:
+                    section = part[0]
+                    heading_line = (
+                        "#" * section.level + " " + section.heading
+                        if section.level
+                        else ""
+                    )
+                    child_groups = group_children_into_parents(
+                        [drafts[index].text for index in owned_draft_indexes],
+                        heading_line,
+                    )
+                    created_count = len(child_groups)
+                    created_parents = parents[
+                        parent_cursor:parent_cursor + created_count
+                    ]
+                    oversized_sections.append((doc, section, created_parents))
+                else:
+                    created_count = 1
+                if split_group_was_split:
+                    parents_from_split_groups += created_count
+                parent_cursor += created_count
+
+    parent_count = sum(page_parent_counts)
+    print("\nParent report:")
+    print(f"Total parents: {parent_count}")
+    print(
+        "Parents per page: "
+        f"median {median(page_parent_counts) if page_parent_counts else 0:.1f}, "
+        f"maximum {max(page_parent_counts, default=0)}"
+    )
+    print(
+        "Children per parent: "
+        f"median {median(parent_child_counts) if parent_child_counts else 0:.1f}, "
+        f"maximum {max(parent_child_counts, default=0)}"
+    )
+    print(
+        "Parent length (characters): "
+        f"median {median(parent_lengths) if parent_lengths else 0:.1f}, "
+        f"10th percentile {percentile(parent_lengths, 0.1):.1f}, "
+        f"90th percentile {percentile(parent_lengths, 0.9):.1f}, "
+        f"maximum {max(parent_lengths, default=0):.1f}"
+    )
+    print(f"Parents above {PARENT_MAX_CHARS}: {parent_limit_failures}")
+    print(f"Drafts without a valid parent: {drafts_without_parent}")
+    print(f"Parents without children: {parents_without_children}")
+    print(
+        "Children missing nonblank lines from their parent: "
+        f"{len(children_missing_lines)}"
+    )
+    for doc_id, heading_path, line in children_missing_lines[:3]:
+        print(f"  {doc_id} | {heading_path} | {line}")
+    print(
+        "Section body lines missing from parents: "
+        f"{len(section_missing_lines)}"
+    )
+    for doc_id, heading_path, line in section_missing_lines[:3]:
+        print(f"  {doc_id} | {heading_path} | {line}")
+    print(
+        "Parents from split groups: "
+        f"{parents_from_split_groups}"
+    )
+    print(
+        "Parents from oversized single sections: "
+        f"{sum(len(section_parents) for _, _, section_parents in oversized_sections)}"
+    )
+    for doc, section, section_parents in oversized_sections:
+        print(
+            f"  {doc.doc_id} | {section.heading_path} | "
+            f"{len(section_parents)} parents"
+        )
+    context_percentage = (
+        no_context_children / total_children * 100 if total_children else 0
+    )
+    print(
+        "Children whose parent is not longer than 1.1x the child: "
+        f"{context_percentage:.1f}%"
+    )
+
+    if parent_entries:
+        doc, parent, child_indexes, drafts = parent_entries[0]
+        print("\nParent and child draft summary:")
+        print(f"  {doc.doc_id} | {parent.parent_id} | {parent.heading_path}")
+        for draft_index in child_indexes:
+            print(
+                f"  draft index {draft_index}: "
+                f"{len(drafts[draft_index].text)} characters"
+            )
+
+    page_parents: dict[str, tuple[Document, list[Parent]]] = {}
+    for doc, parent, _, _ in parent_entries:
+        if doc.doc_id not in page_parents:
+            page_parents[doc.doc_id] = (doc, [])
+        page_parents[doc.doc_id][1].append(parent)
+    if page_parents:
+        doc, page_records = max(
+            page_parents.values(),
+            key=lambda item: len(item[1]),
+        )
+        print(f"\nParent paths for {doc.doc_id}:")
+        for parent in page_records:
+            print(f"  {parent.parent_id} | {parent.heading_path}")
+
+    if oversized_sections:
+        doc, section, section_parents = oversized_sections[0]
+        print(f"\nOversized section example: {doc.doc_id} | {section.heading_path}")
+        for parent in section_parents:
+            print(f"  {parent.parent_id}: {len(parent.text)} characters")
 
 
 def main() -> None:
@@ -448,6 +680,7 @@ def main() -> None:
     print_block_example("Piece of a split table", split_table_examples)
     print_block_example("Piece of a split code block", split_code_examples)
     print_draft_example("Chunk made of several packed blocks", packed_examples)
+    print_parent_report(document_sections)
 
 
 if __name__ == "__main__":

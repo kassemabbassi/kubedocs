@@ -9,8 +9,9 @@ from app.config import (
     HARD_MAX_CHARS,
     MIN_CHILD_CHARS,
     OVERLAP_CHARS,
+    PARENT_MAX_CHARS,
 )
-from app.schemas import Document
+from app.schemas import Document, Parent
 
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
@@ -1028,3 +1029,206 @@ def split_into_sections(doc: Document) -> list[Section]:
 
     finish_section()
     return sections
+
+
+def section_url(doc: Document, anchor: str) -> str:
+    """Return a page URL with its section anchor when one is present."""
+    return f"{doc.url}#{anchor}" if anchor else doc.url
+
+
+def render_sections(sections: list[Section]) -> str:
+    """Render consecutive sections as Markdown with heading context."""
+    rendered: list[str] = []
+    for section in sections:
+        heading = "#" * section.level + " " + section.heading if section.level else ""
+        if heading and section.body:
+            rendered.append(f"{heading}\n{section.body}")
+        elif heading:
+            rendered.append(heading)
+        else:
+            rendered.append(section.body)
+    return "\n\n".join(rendered)
+
+
+def group_by_top_level(sections: list[Section]) -> list[list[Section]]:
+    """Group sections by their smallest non-introduction heading level."""
+    top_level = min(
+        (section.level for section in sections if section.level > 0),
+        default=None,
+    )
+    if top_level is None:
+        return [[section] for section in sections]
+
+    groups: list[list[Section]] = []
+    current: list[Section] = []
+    for section in sections:
+        if section.level == 0:
+            if current:
+                groups.append(current)
+                current = []
+            groups.append([section])
+        elif not current or section.level == top_level:
+            if current:
+                groups.append(current)
+            current = [section]
+        else:
+            current.append(section)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def split_group(sections: list[Section]) -> list[list[Section]]:
+    """Split and greedily repack a heading group within the parent limit."""
+    if not sections:
+        return []
+    if len(sections) == 1 or len(render_sections(sections)) <= PARENT_MAX_CHARS:
+        return [sections]
+
+    split_level = min(section.level for section in sections[1:])
+    segments: list[list[Section]] = []
+    start = 0
+    for index in range(1, len(sections)):
+        if sections[index].level == split_level:
+            segments.append(sections[start:index])
+            start = index
+    segments.append(sections[start:])
+
+    split_parts = [
+        part
+        for segment in segments
+        for part in split_group(segment)
+    ]
+    packed: list[list[Section]] = []
+    for part in split_parts:
+        if (
+            packed
+            and len(render_sections([*packed[-1], *part])) <= PARENT_MAX_CHARS
+        ):
+            packed[-1].extend(part)
+        else:
+            packed.append(list(part))
+    return packed
+
+
+def group_children_into_parents(
+    chunk_texts: list[str],
+    heading_line: str,
+) -> list[list[int]]:
+    """Group consecutive child indexes within the rendered parent limit."""
+    groups: list[list[int]] = []
+    current: list[int] = []
+    for index, chunk_text in enumerate(chunk_texts):
+        candidate = [*current, index]
+        rendered = "\n\n".join(chunk_texts[child_index] for child_index in candidate)
+        if not groups and heading_line:
+            rendered = f"{heading_line}\n\n{rendered}"
+        if current and len(rendered) > PARENT_MAX_CHARS:
+            groups.append(current)
+            current = [index]
+        else:
+            current = candidate
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _include_child_only_lines(
+    parent_text: str,
+    drafts: list[ChunkDraft],
+    draft_indexes: list[int],
+) -> str:
+    """Retain child-only lines introduced by splitting in the parent text."""
+    present_lines = {line.strip() for line in parent_text.splitlines() if line.strip()}
+    missing_lines: list[str] = []
+    for draft_index in draft_indexes:
+        for line in drafts[draft_index].text.splitlines():
+            stripped_line = line.strip()
+            if stripped_line and stripped_line not in present_lines:
+                present_lines.add(stripped_line)
+                missing_lines.append(line)
+    if not missing_lines:
+        return parent_text
+    addition = "\n".join(missing_lines)
+    return f"{parent_text}\n{addition}" if parent_text else addition
+
+
+def build_parents(
+    doc: Document,
+    sections: list[Section],
+    drafts: list[ChunkDraft],
+) -> tuple[list[Parent], list[int]]:
+    """Build ordered parent records and map every draft to its parent index."""
+    drafts_by_section: dict[int, list[int]] = {}
+    for draft_index, draft in enumerate(drafts):
+        drafts_by_section.setdefault(draft.section_order, []).append(draft_index)
+
+    parents: list[Parent] = []
+    draft_parent_indexes = [-1] * len(drafts)
+    for top_level_group in group_by_top_level(sections):
+        for part in split_group(top_level_group):
+            part_draft_indexes = [
+                draft_index
+                for section in part
+                for draft_index in drafts_by_section.get(section.order, [])
+            ]
+            if not part_draft_indexes:
+                continue
+
+            section = part[0]
+            rendered_part = render_sections(part)
+            parent_text = _include_child_only_lines(
+                rendered_part,
+                drafts,
+                part_draft_indexes,
+            )
+            if len(part) > 1 or len(parent_text) <= PARENT_MAX_CHARS:
+                parent = Parent(
+                    parent_id=f"{doc.doc_id}::p{len(parents)}",
+                    doc_id=doc.doc_id,
+                    version=doc.version,
+                    title=doc.title,
+                    heading_path=list(section.heading_path),
+                    url=section_url(doc, section.anchor),
+                    text=parent_text,
+                )
+                parent_index = len(parents)
+                parents.append(parent)
+                for draft_index in part_draft_indexes:
+                    draft_parent_indexes[draft_index] = parent_index
+                continue
+
+            heading_line = (
+                "#" * section.level + " " + section.heading
+                if section.level
+                else ""
+            )
+            section_drafts = [
+                drafts[draft_index].text for draft_index in part_draft_indexes
+            ]
+            for child_indexes in group_children_into_parents(
+                section_drafts,
+                heading_line,
+            ):
+                parent_text = "\n\n".join(
+                    section_drafts[child_index] for child_index in child_indexes
+                )
+                if child_indexes and child_indexes[0] == 0 and heading_line:
+                    parent_text = f"{heading_line}\n\n{parent_text}"
+                parent = Parent(
+                    parent_id=f"{doc.doc_id}::p{len(parents)}",
+                    doc_id=doc.doc_id,
+                    version=doc.version,
+                    title=doc.title,
+                    heading_path=list(section.heading_path),
+                    url=section_url(doc, section.anchor),
+                    text=parent_text,
+                )
+                parent_index = len(parents)
+                parents.append(parent)
+                for child_index in child_indexes:
+                    draft_parent_indexes[part_draft_indexes[child_index]] = parent_index
+
+    if any(parent_index < 0 for parent_index in draft_parent_indexes):
+        raise ValueError("Every draft must belong to a section that has a parent")
+    return parents, draft_parent_indexes

@@ -4,16 +4,22 @@ from app.ingestion.chunker import (
     Block,
     ChunkDraft,
     Section,
+    build_parents,
     clean_heading,
     detect_matching_closing_fence,
     detect_opening_fence,
     draft_chunks,
     draft_chunks_for_section,
+    group_by_top_level,
+    group_children_into_parents,
     hard_split,
     has_fence,
     merge_tiny,
     pack_units,
+    render_sections,
+    section_url,
     slugify,
+    split_group,
     split_into_blocks,
     split_into_sections,
     split_list,
@@ -669,3 +675,337 @@ def test_draft_line_coverage_includes_each_nonblank_source_line() -> None:
         for line in section.body.splitlines()
         if line.strip()
     )
+
+
+def make_parent_section(
+    order: int,
+    level: int,
+    heading: str,
+    body: str,
+    heading_path: list[str] | None = None,
+    anchor: str = "",
+) -> Section:
+    """Create a section fixture for parent grouping tests."""
+    title = heading
+    return Section(
+        order=order,
+        level=level,
+        heading=heading,
+        title=title,
+        heading_path=heading_path or ["Page title", title],
+        anchor=anchor,
+        body=body,
+    )
+
+
+def test_parent_renders_top_level_section_and_subsections(monkeypatch) -> None:
+    """Render a heading group into one parent and link all its drafts."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 100)
+    sections = [
+        make_parent_section(0, 1, "Root", "root text", anchor="root"),
+        make_parent_section(1, 2, "Child", "child text"),
+        make_parent_section(2, 3, "Grandchild", "grandchild text"),
+    ]
+    drafts = [
+        ChunkDraft(section.order, section.body, False)
+        for section in sections
+        if section.body
+    ]
+
+    parents, links = build_parents(make_document(""), sections, drafts)
+
+    assert len(parents) == 1
+    assert parents[0].text == (
+        "# Root\nroot text\n\n## Child\nchild text\n\n### Grandchild\ngrandchild text"
+    )
+    assert parents[0].doc_id == make_document("").doc_id
+    assert parents[0].version == "1.37"
+    assert parents[0].title == "Page title"
+    assert parents[0].heading_path == sections[0].heading_path
+    assert links == [0, 0, 0]
+
+
+def test_top_level_sections_are_separate_parents(monkeypatch) -> None:
+    """Keep distinct top-level groups separate even when both are small."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 100)
+    sections = [
+        make_parent_section(0, 2, "First", "one"),
+        make_parent_section(1, 2, "Second", "two"),
+    ]
+    drafts = [ChunkDraft(0, "one", False), ChunkDraft(1, "two", False)]
+
+    parents, links = build_parents(make_document(""), sections, drafts)
+
+    assert [parent.text for parent in parents] == ["## First\none", "## Second\ntwo"]
+    assert links == [0, 1]
+
+
+def test_introduction_gets_own_parent_without_trailing_anchor() -> None:
+    """Give an introduction its own parent and leave its URL unmodified."""
+    intro = make_parent_section(0, 0, "", "Introduction")
+    headed = make_parent_section(1, 1, "Details", "Body", anchor="details")
+    drafts = [ChunkDraft(0, "Introduction", False), ChunkDraft(1, "Body", False)]
+    doc = make_document("")
+
+    parents, links = build_parents(doc, [intro, headed], drafts)
+
+    assert parents[0].url == doc.url
+    assert parents[0].text == "Introduction"
+    assert parents[1].url == f"{doc.url}#details"
+    assert links == [0, 1]
+
+
+def test_skipped_levels_stay_in_the_same_top_level_group() -> None:
+    """Keep skipped heading levels and their return within one group."""
+    sections = [
+        make_parent_section(0, 2, "Top", ""),
+        make_parent_section(1, 4, "Deep", ""),
+        make_parent_section(2, 3, "Return", ""),
+    ]
+
+    groups = group_by_top_level(sections)
+
+    assert groups == [sections]
+    assert render_sections(groups[0]) == "## Top\n\n#### Deep\n\n### Return"
+
+
+def test_split_group_keeps_parts_within_limit_and_packs_small_siblings(
+    monkeypatch,
+) -> None:
+    """Pack adjacent small sibling sections after recursively splitting a group."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 40)
+    sections = [
+        make_parent_section(0, 1, "Root", "r"),
+        make_parent_section(1, 2, "A", "a" * 20),
+        make_parent_section(2, 2, "B", "b" * 9),
+        make_parent_section(3, 2, "C", "c" * 9),
+        make_parent_section(4, 2, "D", "d" * 9),
+    ]
+
+    parts = split_group(sections)
+
+    assert [[section.title for section in part] for part in parts] == [
+        ["Root", "A"],
+        ["B", "C"],
+        ["D"],
+    ]
+    assert all(len(render_sections(part)) <= 40 for part in parts)
+
+
+def test_split_group_recurses_into_subsections(monkeypatch) -> None:
+    """Recursively split a subsection when its own child sections do not fit."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 33)
+    sections = [
+        make_parent_section(0, 1, "Root", ""),
+        make_parent_section(1, 2, "Sub", "s"),
+        make_parent_section(2, 3, "Deep one", "x" * 14),
+        make_parent_section(3, 3, "Deep two", "y" * 14),
+        make_parent_section(4, 2, "Other", "o"),
+    ]
+
+    parts = split_group(sections)
+
+    assert [[section.title for section in part] for part in parts] == [
+        ["Root", "Sub"],
+        ["Deep one"],
+        ["Deep two"],
+        ["Other"],
+    ]
+    assert all(len(render_sections(part)) <= 33 for part in parts)
+
+
+def test_oversized_single_section_parents_group_consecutive_drafts(
+    monkeypatch,
+) -> None:
+    """Group oversized-section drafts in order and put its heading first."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 20)
+    section = make_parent_section(
+        0,
+        2,
+        "Huge",
+        "alpha!\nbeta!\ngamma!",
+        anchor="huge",
+    )
+    drafts = [
+        ChunkDraft(0, "alpha!", False),
+        ChunkDraft(0, "beta!", False),
+        ChunkDraft(0, "gamma!", False),
+    ]
+
+    parents, links = build_parents(make_document(""), [section], drafts)
+
+    assert [parent.text for parent in parents] == [
+        "## Huge\n\nalpha!",
+        "beta!\n\ngamma!",
+    ]
+    assert links == [0, 1, 1]
+    assert all(len(parent.text) <= 20 for parent in parents)
+
+
+def test_empty_subsection_heading_is_kept_with_parent_group(monkeypatch) -> None:
+    """Keep an empty subsection heading as context without making its own parent."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 100)
+    sections = [
+        make_parent_section(0, 1, "Root", "root body"),
+        make_parent_section(1, 2, "Empty child", ""),
+    ]
+    drafts = [ChunkDraft(0, "root body", False)]
+
+    parents, links = build_parents(make_document(""), sections, drafts)
+
+    assert len(parents) == 1
+    assert "## Empty child" in parents[0].text
+    assert links == [0]
+
+
+def test_parent_parts_without_drafts_are_dropped(monkeypatch) -> None:
+    """Drop a heading group that owns no drafts."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 100)
+    sections = [
+        make_parent_section(0, 1, "Has child", "body"),
+        make_parent_section(1, 1, "No child", "unused"),
+    ]
+    drafts = [ChunkDraft(0, "body", False)]
+
+    parents, links = build_parents(make_document(""), sections, drafts)
+
+    assert [parent.heading_path[-1] for parent in parents] == ["Has child"]
+    assert links == [0]
+
+
+def test_parent_links_are_valid_and_every_parent_has_children(monkeypatch) -> None:
+    """Link every draft exactly once and ensure each parent is used."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 30)
+    sections = [
+        make_parent_section(0, 1, "First", "a"),
+        make_parent_section(1, 1, "Second", "b"),
+    ]
+    drafts = [
+        ChunkDraft(0, "a", False),
+        ChunkDraft(1, "b", False),
+    ]
+
+    parents, links = build_parents(make_document(""), sections, drafts)
+
+    assert len(links) == len(drafts)
+    assert all(0 <= parent_index < len(parents) for parent_index in links)
+    assert all(links.count(parent_index) > 0 for parent_index in range(len(parents)))
+
+
+def test_parent_ids_are_sequential_and_deterministic(monkeypatch) -> None:
+    """Assign stable sequential parent IDs on repeated runs."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 16)
+    section = make_parent_section(0, 1, "Large", "first\nsecond")
+    drafts = [ChunkDraft(0, "first", False), ChunkDraft(0, "second", False)]
+    doc = make_document("")
+
+    first_parents, first_links = build_parents(doc, [section], drafts)
+    second_parents, second_links = build_parents(doc, [section], drafts)
+
+    assert [parent.parent_id for parent in first_parents] == [
+        f"{doc.doc_id}::p{index}" for index in range(len(first_parents))
+    ]
+    assert first_parents == second_parents
+    assert first_links == second_links
+
+
+def test_section_url_uses_anchor_only_when_present() -> None:
+    """Append a fragment only when a section anchor is nonempty."""
+    doc = make_document("")
+
+    assert section_url(doc, "") == doc.url
+    assert section_url(doc, "heading") == f"{doc.url}#heading"
+
+
+def test_parent_coverage_and_child_containment(monkeypatch) -> None:
+    """Preserve each section body line and every child line in parent text."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 100)
+    sections = [
+        make_parent_section(0, 1, "Root", "first line\nsecond line"),
+        make_parent_section(1, 2, "Child", "third line"),
+    ]
+    drafts = [
+        ChunkDraft(0, "first line\nsecond line", False),
+        ChunkDraft(1, "third line", False),
+    ]
+
+    parents, links = build_parents(make_document(""), sections, drafts)
+    parent_lines = [set(parent.text.splitlines()) for parent in parents]
+
+    for section, draft in zip(sections, drafts):
+        matching_parent_lines = parent_lines[links[drafts.index(draft)]]
+        assert all(
+            line.strip() in {item.strip() for item in matching_parent_lines}
+            for line in section.body.splitlines()
+            if line.strip()
+        )
+    for draft, parent_index in zip(drafts, links):
+        parent_content = {
+            line.strip() for line in parents[parent_index].text.splitlines()
+        }
+        assert all(
+            line.strip() in parent_content
+            for line in draft.text.splitlines()
+            if line.strip()
+        )
+
+
+def test_parent_text_stays_within_limit_when_sections_can_be_split(
+    monkeypatch,
+) -> None:
+    """Keep generated parent text within the configured maximum."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 30)
+    sections = [
+        make_parent_section(0, 1, "Root", ""),
+        make_parent_section(1, 2, "Child one", "a" * 10),
+        make_parent_section(2, 2, "Child two", "b" * 10),
+    ]
+    drafts = [
+        ChunkDraft(0, "root", False),
+        ChunkDraft(1, "a" * 10, False),
+        ChunkDraft(2, "b" * 10, False),
+    ]
+
+    parents, _ = build_parents(make_document(""), sections, drafts)
+
+    assert all(len(parent.text) <= 30 for parent in parents)
+
+
+def test_parent_coverage_includes_all_nonblank_section_lines(monkeypatch) -> None:
+    """Retain nonblank source lines in parents built from draft text."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 100)
+    sections = [
+        make_parent_section(0, 1, "Root", "first line\nsecond line"),
+        make_parent_section(1, 2, "Child", "third line"),
+    ]
+    drafts = [
+        ChunkDraft(0, "first line\nsecond line", False),
+        ChunkDraft(1, "third line", False),
+    ]
+
+    parents, _ = build_parents(make_document(""), sections, drafts)
+    all_parent_lines = {
+        line.strip()
+        for parent in parents
+        for line in parent.text.splitlines()
+        if line.strip()
+    }
+
+    assert all(
+        line.strip() in all_parent_lines
+        for section in sections
+        for line in section.body.splitlines()
+        if line.strip()
+    )
+
+
+def test_group_children_uses_heading_only_in_first_budget(monkeypatch) -> None:
+    """Count the heading against the first group without repeating it."""
+    monkeypatch.setattr(chunker, "PARENT_MAX_CHARS", 20)
+
+    groups = group_children_into_parents(
+        ["alpha!", "beta!", "gamma!"],
+        "## Huge",
+    )
+
+    assert groups == [[0], [1, 2]]

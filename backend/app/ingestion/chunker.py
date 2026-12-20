@@ -2,6 +2,14 @@
 import re
 from dataclasses import dataclass
 
+from app.config import (
+    CHILD_MAX_CHARS,
+    CHILD_TARGET_CHARS,
+    CODE_BLOCK_MAX_CHARS,
+    HARD_MAX_CHARS,
+    MIN_CHILD_CHARS,
+    OVERLAP_CHARS,
+)
 from app.schemas import Document
 
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
@@ -18,6 +26,13 @@ TABLE_SEPARATOR_RE = re.compile(r"^[ \t]*\|?(.*)\|?[ \t]*$")
 TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 HTML_TABLE_OPEN_RE = re.compile(r"<table\b", re.IGNORECASE)
 HTML_TABLE_CLOSE_RE = re.compile(r"</table\s*>", re.IGNORECASE)
+HTML_THEAD_CLOSE_RE = re.compile(r"</thead\s*>", re.IGNORECASE)
+HTML_TBODY_OPEN_RE = re.compile(r"<tbody\b", re.IGNORECASE)
+HTML_TBODY_CLOSE_RE = re.compile(r"</tbody\s*>", re.IGNORECASE)
+HTML_ROW_OPEN_RE = re.compile(r"<tr\b", re.IGNORECASE)
+HTML_ROW_CLOSE_RE = re.compile(r"</tr\s*>", re.IGNORECASE)
+SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?= [A-Z]|\n)")
+WHITESPACE_RE = re.compile(r"\s+")
 
 
 @dataclass
@@ -25,6 +40,16 @@ class Block:
     """A paragraph, list, table, or code block from a section."""
 
     kind: str
+    text: str
+    has_code: bool
+    intro: str = ""
+
+
+@dataclass
+class ChunkDraft:
+    """Draft chunk text associated with its source section."""
+
+    section_order: int
     text: str
     has_code: bool
 
@@ -213,6 +238,7 @@ def _apply_attachments(blocks: list[Block]) -> list[Block]:
                     kind=following.kind,
                     text=f"{current.text}\n\n{following.text}",
                     has_code=current.has_code or following.has_code,
+                    intro=current.text,
                 )
             )
             index += 2
@@ -309,6 +335,625 @@ def split_into_blocks(body: str) -> list[Block]:
             blocks.append(_make_block("paragraph", paragraph_lines))
 
     return _apply_attachments(blocks)
+
+
+def _separate_intro(block: Block) -> tuple[str, str]:
+    """Return a merged block's intro and its remaining body."""
+    if not block.intro:
+        return "", block.text
+    prefix = f"{block.intro}\n\n"
+    if block.text.startswith(prefix):
+        return block.intro, block.text[len(prefix):]
+    return block.intro, block.text
+
+
+def _join_intro(intro: str, text: str) -> str:
+    """Prefix a body with its optional introduction."""
+    return f"{intro}\n\n{text}" if intro else text
+
+
+def _new_block(kind: str, text: str, intro: str = "") -> Block:
+    """Build a block with code presence derived from its text."""
+    return Block(kind=kind, text=text, has_code=has_fence(text), intro=intro)
+
+
+def _pack_text_units(
+    units: list[str],
+    kind: str,
+    budget: int,
+    intro: str = "",
+    prefix: str = "",
+    suffix: str = "",
+    joiner: str = "\n",
+    tail_limit: int = CHILD_MAX_CHARS,
+) -> list[Block]:
+    """Pack indivisible text units into budgeted blocks with optional wrappers."""
+    groups: list[list[str]] = []
+    current: list[str] = []
+
+    def render(group: list[str], first: bool) -> str:
+        """Render a unit group with its intro and repeated wrappers."""
+        middle = joiner.join(group)
+        wrapped = f"{prefix}{middle}{suffix}"
+        return _join_intro(intro if first else "", wrapped)
+
+    for unit in units:
+        first = not groups
+        candidate = render(current + [unit], first)
+        if current and len(candidate) > budget:
+            groups.append(current)
+            current = [unit]
+        else:
+            current.append(unit)
+    if current:
+        groups.append(current)
+
+    if len(groups) > 1:
+        last_text = render(groups[-1], False)
+        merged_text = render(groups[-2] + groups[-1], len(groups) == 2)
+        if len(last_text) < MIN_CHILD_CHARS and len(merged_text) <= tail_limit:
+            groups[-2].extend(groups[-1])
+            groups.pop()
+
+    return [
+        _new_block(
+            kind,
+            render(group, index == 0),
+            intro if index == 0 and intro else "",
+        )
+        for index, group in enumerate(groups)
+    ]
+
+
+def _top_level_list_units(body: str) -> list[str]:
+    """Split list text at its least-indented item lines."""
+    lines = body.splitlines()
+    item_starts = [
+        (index, len(line) - len(line.lstrip(" \t")))
+        for index, line in enumerate(lines)
+        if ANY_LIST_ITEM_RE.match(line)
+    ]
+    if not item_starts:
+        return [body]
+    top_level_indent = min(indent for _, indent in item_starts)
+    starts = [index for index, indent in item_starts if indent == top_level_indent]
+    if starts[0] > 0:
+        starts.insert(0, 0)
+    return [
+        "\n".join(lines[start:end])
+        for start, end in zip(starts, starts[1:] + [len(lines)])
+    ]
+
+
+def split_list(block: Block) -> list[Block]:
+    """Split an oversized list into groups of top-level items."""
+    intro, body = _separate_intro(block)
+    units = _top_level_list_units(body)
+    budget = CODE_BLOCK_MAX_CHARS if block.has_code else CHILD_TARGET_CHARS
+    tail_limit = HARD_MAX_CHARS if block.has_code else CHILD_MAX_CHARS
+    return _pack_text_units(
+        units,
+        "list",
+        budget,
+        intro=intro,
+        joiner="\n",
+        tail_limit=tail_limit,
+    )
+
+
+def _markdown_table_units(lines: list[str]) -> tuple[str, list[str]]:
+    """Separate a Markdown table's repeated header from its data rows."""
+    header = "\n".join(lines[:2])
+    return header, lines[2:]
+
+
+def _html_table_parts(lines: list[str]) -> tuple[str, list[str], str] | None:
+    """Separate an HTML table into repeated header, rows, and closing lines."""
+    thead_close_index = next(
+        (index for index, line in enumerate(lines) if HTML_THEAD_CLOSE_RE.search(line)),
+        -1,
+    )
+    row_search_start = thead_close_index + 1 if thead_close_index >= 0 else 0
+    first_row = next(
+        (
+            index
+            for index in range(row_search_start, len(lines))
+            if HTML_ROW_OPEN_RE.search(lines[index])
+        ),
+        -1,
+    )
+    if first_row < 0:
+        return None
+
+    rows: list[str] = []
+    row_lines: list[str] = []
+    last_row_end = -1
+    for index in range(first_row, len(lines)):
+        row_lines.append(lines[index])
+        if HTML_ROW_CLOSE_RE.search(lines[index]):
+            rows.append("\n".join(row_lines))
+            row_lines = []
+            last_row_end = index
+            if not any(
+                HTML_ROW_OPEN_RE.search(line)
+                for line in lines[index + 1:]
+            ):
+                break
+    if row_lines or not rows:
+        return None
+
+    prefix = "\n".join(lines[:first_row])
+    suffix_lines = lines[last_row_end + 1:]
+    has_tbody = any(HTML_TBODY_OPEN_RE.search(line) for line in lines[:last_row_end + 1])
+    has_tbody_close = any(HTML_TBODY_CLOSE_RE.search(line) for line in suffix_lines)
+    has_table_close = any(HTML_TABLE_CLOSE_RE.search(line) for line in suffix_lines)
+    if has_tbody and not has_tbody_close:
+        suffix_lines.append("</tbody>")
+    if not has_table_close:
+        suffix_lines.append("</table>")
+    return prefix, rows, "\n".join(suffix_lines)
+
+
+def split_table(block: Block) -> list[Block]:
+    """Split an oversized Markdown or HTML table without cutting rows."""
+    intro, body = _separate_intro(block)
+    lines = body.splitlines()
+    if lines and HTML_TABLE_OPEN_RE.search(lines[0]):
+        html_parts = _html_table_parts(lines)
+        if html_parts is None:
+            pieces = hard_split(body, HARD_MAX_CHARS)
+            return [
+                _new_block("table", _join_intro(intro if index == 0 else "", piece),
+                           intro if index == 0 else "")
+                for index, piece in enumerate(pieces)
+            ]
+        prefix, rows, suffix = html_parts
+        prefix = f"{prefix}\n" if prefix else ""
+        suffix = f"\n{suffix}" if suffix else ""
+        return _pack_text_units(
+            rows,
+            "table",
+            CHILD_TARGET_CHARS,
+            intro=intro,
+            prefix=prefix,
+            suffix=suffix,
+            joiner="\n",
+            tail_limit=CHILD_MAX_CHARS,
+        )
+
+    if len(lines) < 2:
+        return [block]
+    header, rows = _markdown_table_units(lines)
+    if not rows:
+        return [block]
+    return _pack_text_units(
+        rows,
+        "table",
+        CHILD_TARGET_CHARS,
+        intro=intro,
+        prefix=f"{header}\n",
+        joiner="\n",
+        tail_limit=CHILD_MAX_CHARS,
+    )
+
+
+def _sentence_spans(text: str, budget: int) -> list[tuple[int, int]]:
+    """Split text at sentence boundaries and add configured sentence overlap."""
+    if not text:
+        return []
+    boundaries = [match.start() for match in SENTENCE_BOUNDARY_RE.finditer(text)]
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < len(text):
+        max_end = min(start + budget, len(text))
+        if max_end == len(text):
+            spans.append((start, len(text)))
+            break
+        sentence_ends = [point for point in boundaries if start < point <= max_end]
+        if sentence_ends:
+            end = sentence_ends[-1]
+        else:
+            whitespace_ends = [
+                match.end()
+                for match in WHITESPACE_RE.finditer(text, start, max_end)
+                if match.end() > start
+            ]
+            end = whitespace_ends[-1] if whitespace_ends else max_end
+        if end <= start:
+            end = max_end
+        spans.append((start, end))
+        if end >= len(text):
+            break
+        overlap_starts = [
+            point
+            for point in boundaries
+            if max(start + 1, end - OVERLAP_CHARS) <= point < end
+        ]
+        start = overlap_starts[0] if overlap_starts else end
+    return spans
+
+
+def split_paragraph(block: Block) -> list[Block]:
+    """Split an oversized paragraph at sentence boundaries with overlap."""
+    intro, body = _separate_intro(block)
+    budget = max(1, CHILD_TARGET_CHARS - (len(intro) + 2 if intro else 0))
+    spans = _sentence_spans(body, budget)
+    if len(spans) > 1:
+        last_start, last_end = spans[-1]
+        last_text = body[last_start:last_end]
+        if len(last_text) < MIN_CHILD_CHARS:
+            previous_start, _ = spans[-2]
+            merged_text = body[previous_start:last_end]
+            if len(merged_text) + (len(intro) + 2 if intro else 0) <= CHILD_MAX_CHARS:
+                spans[-2:] = [(previous_start, last_end)]
+    return [
+        _new_block(
+            "paragraph",
+            _join_intro(intro if index == 0 else "", body[start:end]),
+            intro if index == 0 else "",
+        )
+        for index, (start, end) in enumerate(spans)
+    ]
+
+
+def _split_long_line(line: str, limit: int) -> list[str]:
+    """Split an overlong line at whitespace or at the character limit."""
+    if limit < 1:
+        raise ValueError("limit must be at least one character")
+    pieces: list[str] = []
+    start = 0
+    while start < len(line):
+        end = min(start + limit, len(line))
+        if end < len(line):
+            whitespace = [
+                match.end()
+                for match in WHITESPACE_RE.finditer(line, start, end)
+                if match.end() > start
+            ]
+            if whitespace:
+                end = whitespace[-1]
+        if end <= start:
+            end = min(start + limit, len(line))
+        pieces.append(line[start:end])
+        start = end
+    return pieces
+
+
+def _fence_states(
+    lines: list[str],
+) -> list[tuple[str, int, str] | None]:
+    """Return the active fence state before every line boundary."""
+    states: list[tuple[str, int, str] | None] = []
+    active: tuple[str, int, str] | None = None
+    for line in lines:
+        states.append(active)
+        if active:
+            if detect_matching_closing_fence(line, active[0], active[1]):
+                active = None
+            continue
+        opening = detect_opening_fence(line)
+        if opening:
+            active = (opening[0], opening[1], line)
+    states.append(active)
+    return states
+
+
+def _render_hard_piece(
+    lines: list[str],
+    start: int,
+    end: int,
+    states: list[tuple[str, int, str] | None],
+) -> str:
+    """Render a line range with balancing fences at its edges."""
+    piece_lines: list[str] = []
+    start_state = states[start]
+    end_state = states[end]
+    if start_state:
+        piece_lines.append(start_state[2])
+    piece_lines.extend(lines[start:end])
+    if end_state:
+        opening = FENCE_OPEN_RE.match(end_state[2])
+        indentation = opening.group(1) if opening else ""
+        piece_lines.append(indentation + end_state[0] * end_state[1])
+    return "\n".join(piece_lines)
+
+
+def hard_split(text: str, limit: int) -> list[str]:
+    """Split text at line boundaries and balance any fences across pieces."""
+    if limit < 1:
+        raise ValueError("limit must be at least one character")
+    original_lines = text.splitlines()
+    if not original_lines:
+        return [text] if text else []
+
+    max_fence_line = max(
+        (
+            len(line)
+            for line in original_lines
+            if detect_opening_fence(line)
+        ),
+        default=0,
+    )
+    line_limit = max(1, limit - (2 * max_fence_line) - 2)
+    lines: list[str] = []
+    active_fence: tuple[str, int] | None = None
+    for line in original_lines:
+        if active_fence:
+            lines.extend(
+                [line]
+                if detect_matching_closing_fence(
+                    line,
+                    active_fence[0],
+                    active_fence[1],
+                )
+                else _split_long_line(line, line_limit)
+            )
+            if detect_matching_closing_fence(line, active_fence[0], active_fence[1]):
+                active_fence = None
+            continue
+        opening = detect_opening_fence(line)
+        if opening:
+            lines.append(line)
+            active_fence = opening
+        else:
+            lines.extend(_split_long_line(line, line_limit))
+
+    states = _fence_states(lines)
+    pieces: list[str] = []
+    start = 0
+    while start < len(lines):
+        best_end = 0
+        raw_length = 0
+        start_state = states[start]
+        prefix_length = len(start_state[2]) + 1 if start_state else 0
+        for end in range(start + 1, len(lines) + 1):
+            raw_length += len(lines[end - 1]) + (1 if end - start > 1 else 0)
+            end_state = states[end]
+            suffix_length = (
+                len(end_state[0]) * end_state[1] + 1
+                if end_state
+                else 0
+            )
+            if raw_length + prefix_length + suffix_length <= limit:
+                best_end = end
+            if raw_length > limit + (2 * max_fence_line) + 2:
+                break
+        if best_end == 0:
+            raise ValueError("limit is too small to preserve a code fence")
+        pieces.append(_render_hard_piece(lines, start, best_end, states))
+        start = best_end
+    return pieces
+
+
+def _code_cut(lines: list[str], budget: int) -> int:
+    """Choose a code split line using the configured priority order."""
+    nonblank_indents = [_leading_spaces(line) for line in lines if line.strip()]
+    minimum_indent = min(nonblank_indents, default=0)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+
+    candidates: list[tuple[int, int, int]] = []
+    for index, line in enumerate(lines):
+        if index > 0:
+            candidates.append((4, index, offsets[index] - 1))
+        if line == "---" and index > 0:
+            candidates.append((0, index, offsets[index] - 1))
+        if not line.strip():
+            if index + 1 < len(lines) and lines[index + 1].strip() and (
+                _leading_spaces(lines[index + 1]) == minimum_indent
+            ):
+                candidates.append((1, index + 1, offsets[index + 1] - 1))
+            if index + 1 < len(lines):
+                candidates.append((2, index + 1, offsets[index + 1] - 1))
+        if line.strip() and _leading_spaces(line) == minimum_indent and index > 0:
+            candidates.append((3, index, offsets[index] - 1))
+
+    window = [
+        candidate
+        for candidate in candidates
+        if budget * 0.6 <= candidate[2] <= budget
+    ]
+    eligible = window or [candidate for candidate in candidates if candidate[2] <= budget]
+    if eligible:
+        priority = min(candidate[0] for candidate in eligible)
+        return max(
+            (candidate for candidate in eligible if candidate[0] == priority),
+            key=lambda candidate: candidate[2],
+        )[1]
+    boundaries = [index for index in range(1, len(lines)) if offsets[index] - 1 <= budget]
+    if boundaries:
+        return boundaries[-1]
+    return 0
+
+
+def split_code(block: Block) -> list[Block]:
+    """Split an oversized fenced code block and preserve its fence lines."""
+    intro, body = _separate_intro(block)
+    lines = body.splitlines()
+    opening = detect_opening_fence(lines[0]) if lines else None
+    if opening is None:
+        return [
+            _new_block(
+                "code",
+                _join_intro(intro if index == 0 else "", piece),
+                intro if index == 0 else "",
+            )
+            for index, piece in enumerate(hard_split(body, CODE_BLOCK_MAX_CHARS))
+        ]
+
+    opening_line = lines[0]
+    fence_char, fence_length = opening
+    closing_line = (
+        lines[-1]
+        if len(lines) > 1
+        and detect_matching_closing_fence(lines[-1], fence_char, fence_length)
+        else opening_line[:len(opening_line) - len(opening_line.lstrip(" \t"))]
+        + fence_char * fence_length
+    )
+    inner_lines = lines[1:-1] if closing_line == lines[-1] and len(lines) > 1 else lines[1:]
+    if not inner_lines:
+        return [block]
+
+    wrapper_length = len(opening_line) + len(closing_line) + 2
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < len(inner_lines):
+        piece_intro_length = len(intro) + 2 if intro and not spans else 0
+        budget = max(1, CODE_BLOCK_MAX_CHARS - wrapper_length - piece_intro_length)
+        remaining_length = len("\n".join(inner_lines[start:]))
+        if remaining_length <= budget:
+            spans.append((start, len(inner_lines)))
+            break
+        cut = _code_cut(inner_lines[start:], budget)
+        if cut <= 0:
+            long_line = inner_lines[start]
+            available = max(1, budget)
+            parts = _split_long_line(long_line, available)
+            if len(parts) == 1:
+                spans.append((start, start + 1))
+                start += 1
+            else:
+                inner_lines[start:start + 1] = parts
+            continue
+        spans.append((start, start + cut))
+        start += cut
+
+    def render(span: tuple[int, int], include_intro: bool) -> str:
+        """Wrap code lines with their original opening and matching closing fence."""
+        contents = "\n".join(inner_lines[span[0]:span[1]])
+        fenced = f"{opening_line}\n{contents}\n{closing_line}"
+        return _join_intro(intro if include_intro else "", fenced)
+
+    if len(spans) > 1 and len(render(spans[-1], False)) < MIN_CHILD_CHARS:
+        merged_span = (spans[-2][0], spans[-1][1])
+        if len(render(merged_span, len(spans) == 2)) <= HARD_MAX_CHARS:
+            spans[-2:] = [merged_span]
+    return [
+        _new_block(
+            "code",
+            render(span, index == 0),
+            intro if index == 0 and intro else "",
+        )
+        for index, span in enumerate(spans)
+    ]
+
+
+def split_oversized(block: Block) -> list[Block]:
+    """Split a block only when it exceeds its kind-specific size limit."""
+    maximum = CODE_BLOCK_MAX_CHARS if block.has_code else CHILD_MAX_CHARS
+    if len(block.text) <= maximum:
+        return [block]
+    splitters = {
+        "paragraph": split_paragraph,
+        "list": split_list,
+        "table": split_table,
+        "code": split_code,
+    }
+    splitter = splitters.get(block.kind, split_paragraph)
+    pieces: list[Block] = []
+    for piece in splitter(block):
+        if len(piece.text) <= HARD_MAX_CHARS:
+            pieces.append(piece)
+            continue
+        hard_pieces = hard_split(piece.text, HARD_MAX_CHARS)
+        pieces.extend(
+            _new_block(
+                piece.kind,
+                text,
+                piece.intro if index == 0 else "",
+            )
+            for index, text in enumerate(hard_pieces)
+        )
+    return pieces
+
+
+def pack_units(units: list[Block]) -> list[Block]:
+    """Pack ordered block units into child-sized blocks."""
+    chunks: list[Block] = []
+    current: list[Block] = []
+    current_has_large_unit = False
+    for unit in units:
+        candidate_text = "\n\n".join([part.text for part in current] + [unit.text])
+        current_text = "\n\n".join(part.text for part in current)
+        fits_target = len(candidate_text) <= CHILD_TARGET_CHARS
+        fits_small_exception = (
+            current
+            and len(current_text) < MIN_CHILD_CHARS
+            and len(candidate_text) <= CHILD_MAX_CHARS
+        )
+        fits_large_unit = (
+            current
+            and current_has_large_unit
+            and len(candidate_text) <= CHILD_MAX_CHARS
+        )
+        if current and (fits_target or fits_small_exception or fits_large_unit):
+            current.append(unit)
+            current_has_large_unit = (
+                current_has_large_unit or len(unit.text) > CHILD_TARGET_CHARS
+            )
+        else:
+            if current:
+                text = "\n\n".join(part.text for part in current)
+                chunks.append(_new_block("paragraph", text))
+            current = [unit]
+            current_has_large_unit = len(unit.text) > CHILD_TARGET_CHARS
+    if current:
+        chunks.append(_new_block("paragraph", "\n\n".join(part.text for part in current)))
+    return chunks
+
+
+def merge_tiny(chunks: list[Block]) -> list[Block]:
+    """Merge tiny chunks with a same-section neighbor when they fit."""
+    pending = list(chunks)
+    merged: list[Block] = []
+    index = 0
+    while index < len(pending):
+        current = pending[index]
+        if len(current.text) < MIN_CHILD_CHARS and len(pending) > 1:
+            if merged:
+                previous = merged[-1]
+                combined = f"{previous.text}\n\n{current.text}"
+                if len(combined) <= CHILD_MAX_CHARS:
+                    merged[-1] = _new_block("paragraph", combined)
+                    index += 1
+                    continue
+            if index + 1 < len(pending):
+                following = pending[index + 1]
+                combined = f"{current.text}\n\n{following.text}"
+                if len(combined) <= CHILD_MAX_CHARS:
+                    pending[index + 1] = _new_block("paragraph", combined)
+                    index += 1
+                    continue
+        merged.append(current)
+        index += 1
+    return merged
+
+
+def draft_chunks_for_section(section: Section) -> list[ChunkDraft]:
+    """Split, size, and pack blocks from one section into draft chunks."""
+    source_blocks = split_into_blocks(section.body)
+    if not source_blocks:
+        return []
+    units = [
+        piece
+        for block in source_blocks
+        for piece in split_oversized(block)
+    ]
+    chunks = merge_tiny(pack_units(units))
+    return [
+        ChunkDraft(section.order, block.text, has_fence(block.text))
+        for block in chunks
+    ]
+
+
+def draft_chunks(sections: list[Section]) -> list[ChunkDraft]:
+    """Create ordered chunk drafts for all sections."""
+    return [
+        draft
+        for section in sections
+        for draft in draft_chunks_for_section(section)
+    ]
 
 
 def split_into_sections(doc: Document) -> list[Section]:

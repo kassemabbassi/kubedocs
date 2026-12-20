@@ -1,9 +1,25 @@
+import app.ingestion.chunker as chunker
+import pytest
 from app.ingestion.chunker import (
+    Block,
+    ChunkDraft,
+    Section,
     clean_heading,
+    detect_matching_closing_fence,
+    detect_opening_fence,
+    draft_chunks,
+    draft_chunks_for_section,
+    hard_split,
     has_fence,
+    merge_tiny,
+    pack_units,
     slugify,
     split_into_blocks,
     split_into_sections,
+    split_list,
+    split_oversized,
+    split_paragraph,
+    split_table,
 )
 from app.schemas import Document
 
@@ -262,6 +278,7 @@ def test_attachment_merges_introduction_with_code_list_and_table() -> None:
         assert blocks[0].kind == kind
         assert blocks[0].has_code is has_code
         assert "\n\n" in blocks[0].text
+    assert split_into_blocks(examples[0][0])[0].intro == "Run the command:"
 
 
 def test_long_colon_ending_intro_is_not_attached() -> None:
@@ -347,3 +364,308 @@ def test_has_fence_detects_only_fence_openers() -> None:
     assert has_fence("text\n  ```yaml\nvalue: yes")
     assert has_fence("~~~\ncode")
     assert not has_fence("plain text with ``` inline")
+
+
+def make_section(body: str, order: int = 0) -> Section:
+    """Create a small section fixture for draft tests."""
+    return Section(
+        order=order,
+        level=1,
+        heading="Heading",
+        title="Heading",
+        heading_path=["Page title", "Heading"],
+        anchor="heading",
+        body=body,
+    )
+
+
+def is_balanced_fences(text: str) -> bool:
+    """Return whether each opening fence in text has a matching closer."""
+    active = None
+    for line in text.splitlines():
+        if active:
+            if detect_matching_closing_fence(line, active[0], active[1]):
+                active = None
+        else:
+            active = detect_opening_fence(line)
+    return active is None
+
+
+def test_empty_section_produces_no_chunk_draft() -> None:
+    """Drop sections whose bodies contain no blocks."""
+    assert draft_chunks_for_section(make_section(" \n\n")) == []
+
+
+def test_small_blocks_pack_in_order_with_blank_line() -> None:
+    """Pack small blocks from one section in order."""
+    section = make_section("First paragraph.\n\nSecond paragraph.")
+
+    drafts = draft_chunks_for_section(section)
+
+    assert drafts == [
+        ChunkDraft(0, "First paragraph.\n\nSecond paragraph.", False)
+    ]
+
+
+def test_large_text_blocks_start_new_chunks_within_text_maximum() -> None:
+    """Start a new chunk for target-sized text while respecting child maximum."""
+    section = make_section(
+        ("A" * 1000) + ".\n\n" + ("B" * 1000) + "."
+    )
+
+    drafts = draft_chunks_for_section(section)
+
+    assert len(drafts) >= 2
+    assert all(len(draft.text) <= 1800 for draft in drafts)
+
+
+def test_drafts_do_not_span_sections() -> None:
+    """Keep drafts from separate sections separate and preserve their order."""
+    drafts = draft_chunks(
+        [make_section("First section.", 2), make_section("Second section.", 3)]
+    )
+
+    assert [draft.section_order for draft in drafts] == [2, 3]
+
+
+def test_large_code_unit_is_not_combined_past_child_max() -> None:
+    """Keep a large code unit whole when neighbors would exceed child maximum."""
+    code = "```yaml\n" + ("a" * 1900) + "\n```"
+    units = [
+        Block("paragraph", "before" * 50, False),
+        Block("code", code, True),
+        Block("paragraph", "after" * 50, False),
+    ]
+
+    chunks = pack_units(units)
+
+    assert any(chunk.text == code for chunk in chunks)
+    assert all(
+        len(chunk.text) <= 1800 or chunk.text == code
+        for chunk in chunks
+    )
+
+
+def test_oversized_code_is_split_with_balanced_fences_and_yaml_priority() -> None:
+    """Split long fenced code and prefer YAML document separators."""
+    first_doc = "top: " + ("a" * 2100)
+    second_doc = "next: " + ("b" * 1200)
+    block = Block(
+        "code",
+        f"```yaml\n{first_doc}\n---\n{second_doc}\n```",
+        True,
+    )
+
+    pieces = split_oversized(block)
+
+    assert len(pieces) >= 2
+    assert all(piece.text.startswith("```yaml\n") for piece in pieces)
+    assert all(piece.text.endswith("\n```") for piece in pieces)
+    assert all(is_balanced_fences(piece.text) for piece in pieces)
+    inner_lines = [
+        line
+        for piece in pieces
+        for line in piece.text.splitlines()[1:-1]
+    ]
+    assert inner_lines == [first_doc, "---", second_doc]
+    assert pieces[0].text.splitlines()[-2] == first_doc
+    assert pieces[1].text.splitlines()[1] == "---"
+
+
+def test_code_split_prefers_blank_line_before_top_level_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prefer a blank line before a top-level line when no YAML separator exists."""
+    monkeypatch.setattr(chunker, "CODE_BLOCK_MAX_CHARS", 100)
+    monkeypatch.setattr(chunker, "MIN_CHILD_CHARS", 0)
+    lines = ["top: " + ("a" * 50), "", "next: " + ("b" * 60), "last: " + ("c" * 50)]
+    block = Block("code", "```yaml\n" + "\n".join(lines) + "\n```", True)
+
+    pieces = chunker.split_code(block)
+
+    assert len(pieces) > 1
+    assert pieces[0].text.splitlines()[-2] == ""
+    assert pieces[1].text.splitlines()[1] == lines[2]
+
+
+def test_code_tail_shorter_than_minimum_merges_with_previous_piece() -> None:
+    """Apply the code tail rule when the final wrapped piece is tiny."""
+    first = "root: " + ("a" * 2900)
+    tail = "next: " + ("b" * 100)
+    block = Block("code", f"```yaml\n{first}\n{tail}\n```", True)
+
+    pieces = split_oversized(block)
+
+    assert len(pieces) == 1
+    assert first in pieces[0].text
+    assert tail in pieces[0].text
+
+
+def test_split_code_keeps_merged_intro_only_in_first_piece() -> None:
+    """Keep a merged intro only on the first piece of split code."""
+    intro = "Apply this configuration:"
+    code = "```yaml\n" + "\n".join(f"key{i}: {i}" for i in range(500)) + "\n```"
+    block = Block("code", f"{intro}\n\n{code}", True, intro)
+
+    pieces = split_oversized(block)
+
+    assert len(pieces) > 1
+    assert pieces[0].text.startswith(intro + "\n\n")
+    assert all(intro not in piece.text for piece in pieces[1:])
+
+
+def test_oversized_markdown_table_repeats_header_and_keeps_rows_whole() -> None:
+    """Split Markdown tables by rows while repeating the header."""
+    header = "| Name | Description |\n|---|:--:|"
+    rows = [f"| row-{index} | {'x' * 430} |" for index in range(8)]
+    block = Block("table", header + "\n" + "\n".join(rows), False)
+
+    pieces = split_table(block)
+
+    assert len(pieces) > 1
+    assert all(piece.text.startswith(header) for piece in pieces)
+    actual_rows = [
+        line
+        for piece in pieces
+        for line in piece.text.splitlines()[2:]
+    ]
+    assert actual_rows == rows
+    assert all(len(piece.text) <= 1800 for piece in pieces)
+
+
+def test_oversized_html_table_repeats_head_and_is_well_formed() -> None:
+    """Split HTML tables at row ends and balance repeated table tags."""
+    rows = [
+        f"<tr><td>{index}</td><td>{'x' * 480}</td></tr>"
+        for index in range(6)
+    ]
+    text = (
+        '<table class="wide">\n<thead>\n<tr><th>id</th></tr>\n</thead>\n'
+        "<tbody>\n" + "\n".join(rows) + "\n</tbody>\n</table>"
+    )
+    pieces = split_table(Block("table", text, False))
+
+    assert len(pieces) > 1
+    assert all("<thead>\n<tr><th>id</th></tr>\n</thead>" in p.text for p in pieces)
+    assert all(p.text.count("<table") == p.text.count("</table>") == 1 for p in pieces)
+    assert all(p.text.count("<thead>") == p.text.count("</thead>") for p in pieces)
+    assert all(p.text.count("<tbody>") == p.text.count("</tbody>") for p in pieces)
+    assert [row for piece in pieces for row in rows if row in piece.text] == rows
+
+
+def test_oversized_list_splits_by_top_level_items() -> None:
+    """Keep nested lines with their parent and preserve item numbering."""
+    items = [
+        f"{index}. {'x' * 420}\n   - nested {index}"
+        for index in range(1, 7)
+    ]
+    block = Block("list", "\n".join(items), False)
+
+    pieces = split_list(block)
+
+    assert len(pieces) > 1
+    combined = "\n".join(piece.text for piece in pieces)
+    for item in items:
+        assert item in combined
+    assert [f"{index}. " in combined for index in range(1, 7)] == [True] * 6
+
+
+def test_list_with_code_under_code_limit_stays_whole() -> None:
+    """Keep a list with an indented fence whole below its code limit."""
+    text = "- item\n  ```yaml\n  value: " + ("x" * 100) + "\n  ```"
+    block = Block("list", text, True)
+
+    assert split_oversized(block) == [block]
+
+
+def test_paragraph_splitting_uses_sentence_overlap_and_handles_long_words() -> None:
+    """Split long paragraphs at sentence boundaries or whitespace."""
+    sentence = "This is a sentence with useful details. "
+    block = Block("paragraph", sentence * 75, False)
+    pieces = split_paragraph(block)
+    long_word_pieces = split_paragraph(Block("paragraph", "x" * 3000, False))
+
+    assert len(pieces) > 1
+    assert all(len(piece.text) <= 1800 for piece in pieces)
+    assert any(
+        previous.text[-100:] in following.text
+        for previous, following in zip(pieces, pieces[1:])
+    )
+    assert len(long_word_pieces) > 1
+    assert all(len(piece.text) <= 1200 for piece in long_word_pieces)
+
+
+def test_hard_split_balances_fences_and_caps_huge_blocks() -> None:
+    """Hard-split a huge block and balance fenced code in every piece."""
+    block = Block(
+        "code",
+        "```bash\n" + "\n".join(f"echo {index} " + ("x" * 80) for index in range(80)) + "\n```",
+        True,
+    )
+
+    pieces = split_oversized(block)
+
+    assert len(pieces) > 1
+    assert all(len(piece.text) <= 4000 for piece in pieces)
+    assert all(is_balanced_fences(piece.text) for piece in pieces)
+    hard_pieces = hard_split("```bash\n" + ("x" * 9000) + "\n```", 4000)
+    assert all(len(piece) <= 4000 for piece in hard_pieces)
+    assert all(is_balanced_fences(piece) for piece in hard_pieces)
+
+
+def test_merge_tiny_merges_neighbors_but_preserves_single_tiny_chunk() -> None:
+    """Merge a tiny chunk into its previous neighbor when it fits."""
+    chunks = [
+        Block("paragraph", "a" * 500, False),
+        Block("paragraph", "tiny", False),
+    ]
+
+    assert len(merge_tiny(chunks)) == 1
+    assert merge_tiny([Block("paragraph", "tiny", False)]) == [
+        Block("paragraph", "tiny", False)
+    ]
+
+
+def test_drafts_obey_hard_limit_and_set_code_flags() -> None:
+    """Keep draft sizes within the hard limit and set code flags accurately."""
+    section = make_section(
+        "Text paragraph.\n\n```bash\n"
+        + "\n".join(f"echo {index}" for index in range(1000))
+        + "\n```"
+    )
+
+    drafts = draft_chunks_for_section(section)
+
+    assert drafts
+    assert all(len(draft.text) <= 4000 for draft in drafts)
+    assert all(draft.has_code == has_fence(draft.text) for draft in drafts)
+
+
+def test_chunk_drafts_are_deterministic() -> None:
+    """Produce identical chunk drafts for repeated calls with the same sections."""
+    sections = [make_section("First paragraph.\n\nSecond paragraph.", 4)]
+
+    assert draft_chunks(sections) == draft_chunks(sections)
+
+
+def test_draft_line_coverage_includes_each_nonblank_source_line() -> None:
+    """Keep every source line in at least one draft for its section."""
+    section = make_section(
+        "Run these commands:\n\n"
+        + "\n".join(f"- item {index} {'x' * 200}" for index in range(10))
+        + "\n\n```yaml\nroot:\n  child: value\n```"
+    )
+
+    drafts = draft_chunks_for_section(section)
+    combined_lines = [
+        line.strip()
+        for draft in drafts
+        for line in draft.text.splitlines()
+        if line.strip()
+    ]
+
+    assert all(
+        line.strip() in combined_lines
+        for line in section.body.splitlines()
+        if line.strip()
+    )

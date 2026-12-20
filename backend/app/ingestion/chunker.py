@@ -7,11 +7,12 @@ from app.config import (
     CHILD_TARGET_CHARS,
     CODE_BLOCK_MAX_CHARS,
     HARD_MAX_CHARS,
+    MIN_CONTENT_WORDS,
     MIN_CHILD_CHARS,
     OVERLAP_CHARS,
     PARENT_MAX_CHARS,
 )
-from app.schemas import Document, Parent
+from app.schemas import Chunk, Document, Parent
 
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
@@ -1232,3 +1233,150 @@ def build_parents(
     if any(parent_index < 0 for parent_index in draft_parent_indexes):
         raise ValueError("Every draft must belong to a section that has a parent")
     return parents, draft_parent_indexes
+
+
+def is_label_only(text: str, has_code: bool) -> bool:
+    """Return whether text is a short label without code content."""
+    if has_code:
+        return False
+    visible_text = LINK_RE.sub(r"\1", text)
+    content_tokens = [
+        token
+        for token in visible_text.split()
+        if any(character.isalnum() for character in token)
+    ]
+    return len(content_tokens) < MIN_CONTENT_WORDS
+
+
+def absorb_label_chunks(
+    drafts: list[ChunkDraft],
+) -> tuple[list[ChunkDraft], list[ChunkDraft]]:
+    """Merge label-only drafts into same-section neighbors when they fit."""
+    pending = [(draft, [draft]) for draft in drafts]
+    kept: list[tuple[ChunkDraft, list[ChunkDraft]]] = []
+    dropped: list[ChunkDraft] = []
+    index = 0
+
+    while index < len(pending):
+        draft, origins = pending[index]
+        if not is_label_only(draft.text, draft.has_code):
+            kept.append((draft, origins))
+            index += 1
+            continue
+
+        next_index = index + 1
+        if (
+            next_index < len(pending)
+            and pending[next_index][0].section_order == draft.section_order
+        ):
+            next_draft, next_origins = pending[next_index]
+            merged_text = f"{draft.text}\n\n{next_draft.text}"
+            if len(merged_text) <= HARD_MAX_CHARS:
+                pending[next_index] = (
+                    ChunkDraft(
+                        draft.section_order,
+                        merged_text,
+                        has_fence(merged_text),
+                    ),
+                    [*origins, *next_origins],
+                )
+                del pending[index]
+                continue
+
+        previous_index = next(
+            (
+                previous_index
+                for previous_index in range(len(kept) - 1, -1, -1)
+                if kept[previous_index][0].section_order == draft.section_order
+            ),
+            None,
+        )
+        if previous_index is not None:
+            previous_draft, previous_origins = kept[previous_index]
+            merged_text = f"{previous_draft.text}\n\n{draft.text}"
+            if len(merged_text) <= HARD_MAX_CHARS:
+                merged_draft = ChunkDraft(
+                    draft.section_order,
+                    merged_text,
+                    has_fence(merged_text),
+                )
+                merged_origins = [*previous_origins, *origins]
+                del pending[index]
+                if is_label_only(merged_draft.text, merged_draft.has_code):
+                    del kept[previous_index]
+                    pending.insert(index, (merged_draft, merged_origins))
+                else:
+                    kept[previous_index] = (merged_draft, merged_origins)
+                continue
+
+        other_drafts_in_section = any(
+            other_index != index
+            and other_draft.section_order == draft.section_order
+            for other_index, (other_draft, _) in enumerate(pending)
+        ) or any(
+            other_draft.section_order == draft.section_order
+            for other_draft, _ in kept
+        )
+        if not other_drafts_in_section:
+            dropped.extend(origins)
+            del pending[index]
+            continue
+
+        kept.append((draft, origins))
+        index += 1
+
+    return [draft for draft, _ in kept], dropped
+
+
+def make_embed_text(heading_path: list[str], text: str) -> str:
+    """Prefix chunk text with its page title and heading path."""
+    return " > ".join(heading_path) + "\n\n" + text
+
+
+def make_chunks(
+    doc: Document,
+    sections: list[Section],
+    drafts: list[ChunkDraft],
+    parents: list[Parent],
+    parent_index: list[int],
+) -> list[Chunk]:
+    """Build final chunks with deterministic IDs and parent links."""
+    if len(parent_index) != len(drafts):
+        raise ValueError("Each draft must have exactly one parent index")
+    sections_by_order = {section.order: section for section in sections}
+    chunks: list[Chunk] = []
+    for chunk_index, draft in enumerate(drafts):
+        section = sections_by_order[draft.section_order]
+        parent = parents[parent_index[chunk_index]]
+        heading_path = list(section.heading_path)
+        chunks.append(
+            Chunk(
+                chunk_id=f"{doc.doc_id}::c{chunk_index}",
+                parent_id=parent.parent_id,
+                doc_id=doc.doc_id,
+                version=doc.version,
+                title=doc.title,
+                content_type=doc.content_type or "unknown",
+                heading_path=heading_path,
+                url=section_url(doc, section.anchor),
+                text=draft.text,
+                embed_text=make_embed_text(heading_path, draft.text),
+                has_code=draft.has_code,
+            )
+        )
+    return chunks
+
+
+def chunk_document(
+    doc: Document,
+    dropped_out: list[ChunkDraft] | None = None,
+) -> tuple[list[Chunk], list[Parent]]:
+    """Run sectioning, drafting, label absorption, and final record creation."""
+    sections = split_into_sections(doc)
+    drafts = draft_chunks(sections)
+    drafts, dropped = absorb_label_chunks(drafts)
+    if dropped_out is not None:
+        dropped_out.extend(dropped)
+    parents, parent_indexes = build_parents(doc, sections, drafts)
+    chunks = make_chunks(doc, sections, drafts, parents, parent_indexes)
+    return chunks, parents

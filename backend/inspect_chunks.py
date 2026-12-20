@@ -1,6 +1,8 @@
 """Print statistics about heading-based documentation sections."""
+import json
 import random
 import re
+from dataclasses import asdict
 from statistics import median
 
 from app.config import (
@@ -14,22 +16,23 @@ from app.ingestion.chunker import (
     Block,
     ChunkDraft,
     Section,
+    absorb_label_chunks,
+    chunk_document,
     detect_matching_closing_fence,
     detect_opening_fence,
-    build_parents,
     draft_chunks,
-    draft_chunks_for_section,
+    is_label_only,
     group_by_top_level,
-    group_children_into_parents,
     pack_units,
     render_sections,
+    section_url,
     split_into_blocks,
     split_oversized,
     split_into_sections,
     split_group,
 )
 from app.ingestion.loader import load_documents
-from app.schemas import Document, Parent
+from app.schemas import Chunk, Document, Parent
 
 LIST_MARKER_RE = re.compile(r"^(?: {0,3}(?:[-*+]|\d+[.)])|[ \t]+(?:[-*+]|\d+[.)])) ")
 ANY_LIST_MARKER_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)]) ")
@@ -37,6 +40,13 @@ HTML_ROW_RE = re.compile(r"<tr\b", re.IGNORECASE)
 HTML_TABLE_RE = re.compile(r"^\s*<table\b", re.IGNORECASE)
 MARKDOWN_TABLE_ROW_RE = re.compile(r"^\s*\|")
 MARKDOWN_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+FinalDocumentRecord = tuple[
+    Document,
+    list[Section],
+    list[Chunk],
+    list[Parent],
+    list[ChunkDraft],
+]
 
 
 def has_unclosed_fence(text: str) -> bool:
@@ -173,7 +183,7 @@ def count_top_level_items(text: str) -> int:
 def print_chunk_outlier(
     doc: Document,
     section: Section,
-    draft: ChunkDraft,
+    draft: Chunk,
     include_preview: bool,
 ) -> None:
     """Print identifying and structural details for an oversized chunk."""
@@ -196,140 +206,129 @@ def stripped_nonblank_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def print_parent_report(
-    document_sections: list[tuple[Document, list[Section]]],
-) -> None:
-    """Build and report parent records and their child-draft links."""
+def print_parent_report(records: list[FinalDocumentRecord]) -> None:
+    """Report parent statistics and invariants from final pipeline records."""
     page_parent_counts: list[int] = []
     parent_child_counts: list[int] = []
     parent_lengths: list[int] = []
-    parent_entries: list[tuple[Document, Parent, list[int], list[ChunkDraft]]] = []
+    parent_entries: list[tuple[Document, Parent, list[Chunk]]] = []
     oversized_sections: list[tuple[Document, Section, list[Parent]]] = []
-    parents_from_split_groups = 0
-    drafts_without_parent = 0
+    parents_from_split_groups: set[str] = set()
+    chunks_without_parent = 0
     children_missing_lines: list[tuple[str, list[str], str]] = []
     section_missing_lines: list[tuple[str, list[str], str]] = []
+    section_lines_missing_due_to_drops = 0
     no_context_children = 0
     total_children = 0
     parent_limit_failures = 0
     parents_without_children = 0
 
-    for doc, sections in document_sections:
-        drafts = draft_chunks(sections)
-        parents, draft_parent_indexes = build_parents(doc, sections, drafts)
+    for doc, sections, chunks, parents, dropped in records:
         page_parent_counts.append(len(parents))
-        children_by_parent = [0] * len(parents)
-        draft_indexes_by_parent = [[] for _ in parents]
-        section_by_order = {section.order: section for section in sections}
-        draft_indexes_by_section: dict[int, list[int]] = {}
-        for draft_index, draft in enumerate(drafts):
-            draft_indexes_by_section.setdefault(draft.section_order, []).append(
-                draft_index
-            )
-            parent_index = (
-                draft_parent_indexes[draft_index]
-                if draft_index < len(draft_parent_indexes)
-                else -1
-            )
-            if not 0 <= parent_index < len(parents):
-                drafts_without_parent += 1
+        parent_by_id = {parent.parent_id: parent for parent in parents}
+        children_by_parent = {parent.parent_id: [] for parent in parents}
+        for chunk in chunks:
+            parent = parent_by_id.get(chunk.parent_id)
+            if (
+                parent is None
+                or parent.doc_id != chunk.doc_id
+                or parent.version != chunk.version
+            ):
+                chunks_without_parent += 1
                 continue
-
-            children_by_parent[parent_index] += 1
-            draft_indexes_by_parent[parent_index].append(draft_index)
+            children_by_parent[parent.parent_id].append(chunk)
             total_children += 1
-            parent_lines = set(stripped_nonblank_lines(parents[parent_index].text))
+            if len(parent.text) <= 1.1 * len(chunk.text):
+                no_context_children += 1
+            parent_lines = set(stripped_nonblank_lines(parent.text))
             missing_child_line = next(
                 (
                     line
-                    for line in stripped_nonblank_lines(draft.text)
+                    for line in stripped_nonblank_lines(chunk.text)
                     if line not in parent_lines
                 ),
                 None,
             )
             if missing_child_line is not None:
-                section = section_by_order[draft.section_order]
-                children_missing_lines.append(
-                    (doc.doc_id, section.heading_path, missing_child_line)
+                section = next(
+                    (
+                        item
+                        for item in sections
+                        if item.heading_path == chunk.heading_path
+                        and section_url(doc, item.anchor) == chunk.url
+                    ),
+                    None,
                 )
-            if len(parents[parent_index].text) <= 1.1 * len(draft.text):
-                no_context_children += 1
+                children_missing_lines.append(
+                    (
+                        doc.doc_id,
+                        section.heading_path if section else chunk.heading_path,
+                        missing_child_line,
+                    )
+                )
 
-        parent_child_counts.extend(children_by_parent)
+        parent_child_counts.extend(
+            len(children_by_parent[parent.parent_id]) for parent in parents
+        )
         parent_lengths.extend(len(parent.text) for parent in parents)
         parent_limit_failures += sum(
             len(parent.text) > PARENT_MAX_CHARS for parent in parents
         )
-        parents_without_children += sum(count == 0 for count in children_by_parent)
+        parents_without_children += sum(
+            not children_by_parent[parent.parent_id] for parent in parents
+        )
         parent_entries.extend(
-            (doc, parent, draft_indexes_by_parent[parent_index], drafts)
-            for parent_index, parent in enumerate(parents)
+            (doc, parent, children_by_parent[parent.parent_id])
+            for parent in parents
         )
 
-        for section in sections:
-            linked_parent_indexes = {
-                draft_parent_indexes[draft_index]
-                for draft_index in draft_indexes_by_section.get(section.order, [])
-                if draft_index < len(draft_parent_indexes)
-                and 0 <= draft_parent_indexes[draft_index] < len(parents)
-            }
-            parent_lines = {
-                line
-                for parent_index in linked_parent_indexes
-                for line in stripped_nonblank_lines(parents[parent_index].text)
-            }
-            missing_section_line = next(
-                (
-                    line
-                    for line in stripped_nonblank_lines(section.body)
-                    if line not in parent_lines
-                ),
-                None,
+        all_parent_lines = {
+            line
+            for parent in parents
+            for line in stripped_nonblank_lines(parent.text)
+        }
+        dropped_lines_by_section: dict[int, set[str]] = {}
+        for draft in dropped:
+            dropped_lines_by_section.setdefault(draft.section_order, set()).update(
+                stripped_nonblank_lines(draft.text)
             )
+        for section in sections:
+            missing_section_line = None
+            for line in stripped_nonblank_lines(section.body):
+                if line in all_parent_lines:
+                    continue
+                if line in dropped_lines_by_section.get(section.order, set()):
+                    section_lines_missing_due_to_drops += 1
+                elif missing_section_line is None:
+                    missing_section_line = line
             if missing_section_line is not None:
                 section_missing_lines.append(
                     (doc.doc_id, section.heading_path, missing_section_line)
                 )
 
-        parent_cursor = 0
         for top_level_group in group_by_top_level(sections):
             parts = split_group(top_level_group)
-            split_group_was_split = len(parts) > 1
+            group_was_split = len(parts) > 1
             for part in parts:
-                owned_draft_indexes = [
-                    draft_index
-                    for section in part
-                    for draft_index in draft_indexes_by_section.get(section.order, [])
+                section = part[0]
+                section_parents = [
+                    parent
+                    for parent in parents
+                    if parent.heading_path == section.heading_path
+                    and parent.url == section_url(doc, section.anchor)
                 ]
-                if not owned_draft_indexes:
-                    continue
-                is_oversized_section = (
+                if group_was_split:
+                    parents_from_split_groups.update(
+                        parent.parent_id for parent in section_parents
+                    )
+                if (
                     len(part) == 1
                     and len(render_sections(part)) > PARENT_MAX_CHARS
-                )
-                if is_oversized_section:
-                    section = part[0]
-                    heading_line = (
-                        "#" * section.level + " " + section.heading
-                        if section.level
-                        else ""
-                    )
-                    child_groups = group_children_into_parents(
-                        [drafts[index].text for index in owned_draft_indexes],
-                        heading_line,
-                    )
-                    created_count = len(child_groups)
-                    created_parents = parents[
-                        parent_cursor:parent_cursor + created_count
-                    ]
-                    oversized_sections.append((doc, section, created_parents))
-                else:
-                    created_count = 1
-                if split_group_was_split:
-                    parents_from_split_groups += created_count
-                parent_cursor += created_count
+                    and section_parents
+                ):
+                    oversized_sections.append((doc, section, section_parents))
 
-    parent_count = sum(page_parent_counts)
+    parent_count = len(parent_entries)
     print("\nParent report:")
     print(f"Total parents: {parent_count}")
     print(
@@ -350,7 +349,7 @@ def print_parent_report(
         f"maximum {max(parent_lengths, default=0):.1f}"
     )
     print(f"Parents above {PARENT_MAX_CHARS}: {parent_limit_failures}")
-    print(f"Drafts without a valid parent: {drafts_without_parent}")
+    print(f"Chunks without a valid parent: {chunks_without_parent}")
     print(f"Parents without children: {parents_without_children}")
     print(
         "Children missing nonblank lines from their parent: "
@@ -359,14 +358,18 @@ def print_parent_report(
     for doc_id, heading_path, line in children_missing_lines[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
     print(
-        "Section body lines missing from parents: "
+        "Section body lines missing from parents (excluding dropped labels): "
         f"{len(section_missing_lines)}"
     )
     for doc_id, heading_path, line in section_missing_lines[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
     print(
+        "Section lines absent because label drafts were dropped: "
+        f"{section_lines_missing_due_to_drops}"
+    )
+    print(
         "Parents from split groups: "
-        f"{parents_from_split_groups}"
+        f"{len(parents_from_split_groups)}"
     )
     print(
         "Parents from oversized single sections: "
@@ -384,19 +387,15 @@ def print_parent_report(
         "Children whose parent is not longer than 1.1x the child: "
         f"{context_percentage:.1f}%"
     )
-
     if parent_entries:
-        doc, parent, child_indexes, drafts = parent_entries[0]
-        print("\nParent and child draft summary:")
+        doc, parent, children = parent_entries[0]
+        print("\nParent and child summary:")
         print(f"  {doc.doc_id} | {parent.parent_id} | {parent.heading_path}")
-        for draft_index in child_indexes:
-            print(
-                f"  draft index {draft_index}: "
-                f"{len(drafts[draft_index].text)} characters"
-            )
+        for chunk in children:
+            print(f"  {chunk.chunk_id}: {len(chunk.text)} characters")
 
     page_parents: dict[str, tuple[Document, list[Parent]]] = {}
-    for doc, parent, _, _ in parent_entries:
+    for doc, parent, _ in parent_entries:
         if doc.doc_id not in page_parents:
             page_parents[doc.doc_id] = (doc, [])
         page_parents[doc.doc_id][1].append(parent)
@@ -414,6 +413,196 @@ def print_parent_report(
         print(f"\nOversized section example: {doc.doc_id} | {section.heading_path}")
         for parent in section_parents:
             print(f"  {parent.parent_id}: {len(parent.text)} characters")
+
+
+def print_final_chunk_report(
+    records: list[FinalDocumentRecord],
+    absorbed_labels: list[tuple[Document, ChunkDraft, list[str]]],
+    dropped_labels: list[tuple[Document, ChunkDraft, list[str]]],
+) -> None:
+    """Report final chunk distributions, invariants, and examples."""
+    all_chunks = [
+        (doc, chunk)
+        for doc, _, chunks, _, _ in records
+        for chunk in chunks
+    ]
+    all_parents = [
+        parent for _, _, _, parents, _ in records for parent in parents
+    ]
+    chunk_ids = [chunk.chunk_id for _, chunk in all_chunks]
+    parent_ids = [parent.parent_id for parent in all_parents]
+    parent_by_id = {parent.parent_id: parent for parent in all_parents}
+    chunk_counts_by_parent = {parent.parent_id: 0 for parent in all_parents}
+    duplicate_chunk_ids = len(chunk_ids) - len(set(chunk_ids))
+    duplicate_parent_ids = len(parent_ids) - len(set(parent_ids))
+    invalid_parent_links = 0
+    child_containment_failures: list[tuple[str, list[str], str]] = []
+    for doc, chunk in all_chunks:
+        parent = parent_by_id.get(chunk.parent_id)
+        if (
+            parent is None
+            or parent.doc_id != chunk.doc_id
+            or parent.version != chunk.version
+        ):
+            invalid_parent_links += 1
+            continue
+        chunk_counts_by_parent[parent.parent_id] += 1
+        parent_lines = set(stripped_nonblank_lines(parent.text))
+        missing_line = next(
+            (
+                line
+                for line in stripped_nonblank_lines(chunk.text)
+                if line not in parent_lines
+            ),
+            None,
+        )
+        if missing_line is not None:
+            child_containment_failures.append(
+                (doc.doc_id, chunk.heading_path, missing_line)
+            )
+
+    empty_text_chunks = sum(not chunk.text.strip() for _, chunk in all_chunks)
+    empty_paths = sum(not chunk.heading_path for _, chunk in all_chunks)
+    empty_embed_text = sum(not chunk.embed_text.strip() for _, chunk in all_chunks)
+    trailing_hash_urls = sum(chunk.url.endswith("#") for _, chunk in all_chunks)
+    label_only_chunks = sum(
+        is_label_only(chunk.text, chunk.has_code) for _, chunk in all_chunks
+    )
+    chunks_without_code = [
+        entry for entry in all_chunks if not entry[1].has_code
+    ]
+    chunks_with_code = [
+        entry for entry in all_chunks if entry[1].has_code
+    ]
+    oversized_text_chunks = [
+        entry
+        for entry in chunks_without_code
+        if len(entry[1].text) > CHILD_MAX_CHARS
+    ]
+    oversized_code_chunks = [
+        entry
+        for entry in chunks_with_code
+        if len(entry[1].text) > CODE_BLOCK_MAX_CHARS
+    ]
+    oversized_hard_chunks = [
+        entry for entry in all_chunks if len(entry[1].text) > HARD_MAX_CHARS
+    ]
+    unbalanced_chunks = [
+        entry for entry in all_chunks if has_unclosed_fence(entry[1].text)
+    ]
+    oversized_parents = [
+        parent for parent in all_parents if len(parent.text) > PARENT_MAX_CHARS
+    ]
+    parents_without_children = [
+        parent
+        for parent in all_parents
+        if chunk_counts_by_parent.get(parent.parent_id, 0) == 0
+    ]
+
+    section_line_failures: list[tuple[str, list[str], str]] = []
+    missing_dropped_lines = 0
+    for doc, sections, _, parents, dropped in records:
+        parent_lines = {
+            line
+            for parent in parents
+            for line in stripped_nonblank_lines(parent.text)
+        }
+        dropped_lines_by_section: dict[int, set[str]] = {}
+        for draft in dropped:
+            dropped_lines_by_section.setdefault(draft.section_order, set()).update(
+                stripped_nonblank_lines(draft.text)
+            )
+        for section in sections:
+            for line in stripped_nonblank_lines(section.body):
+                if line in parent_lines:
+                    continue
+                if line in dropped_lines_by_section.get(section.order, set()):
+                    missing_dropped_lines += 1
+                else:
+                    section_line_failures.append(
+                        (doc.doc_id, section.heading_path, line)
+                    )
+
+    content_types = ("concept", "task", "tutorial", "index", "unknown")
+    known_content_types = set(content_types[:-1])
+    content_type_counts = {
+        content_type: sum(
+            (
+                chunk.content_type == content_type
+                if content_type != "unknown"
+                else chunk.content_type not in known_content_types
+            )
+            for _, chunk in all_chunks
+        )
+        for content_type in content_types
+    }
+    embed_lengths = [len(chunk.embed_text) for _, chunk in all_chunks]
+    anchored_chunks = sum(
+        "#" in chunk.url and not chunk.url.endswith("#")
+        for _, chunk in all_chunks
+    )
+    anchor_percentage = (
+        anchored_chunks / len(all_chunks) * 100 if all_chunks else 0
+    )
+
+    print("\nFinal chunk report:")
+    print(f"Total chunks: {len(all_chunks)}")
+    print(f"Total parents: {len(all_parents)}")
+    print(f"Label-only drafts absorbed: {len(absorbed_labels)}")
+    for doc, draft, heading_path in absorbed_labels[:5]:
+        print(f"  {doc.doc_id} | {heading_path} | {draft.text!r}")
+    version_137_dropped_labels = [
+        entry for entry in dropped_labels if entry[0].version == "1.37"
+    ]
+    print("Dropped label-only drafts (version 1.37):")
+    for doc, draft, heading_path in version_137_dropped_labels:
+        print(f"{doc.doc_id} | {heading_path} | {draft.text!r}")
+    print(f"Duplicate chunk_id values: {duplicate_chunk_ids}")
+    print(f"Duplicate parent_id values: {duplicate_parent_ids}")
+    print(f"Chunks with an invalid or mismatched parent: {invalid_parent_links}")
+    print(f"Chunks with empty text: {empty_text_chunks}")
+    print(f"Chunks with empty heading_path: {empty_paths}")
+    print(f"Chunks with empty embed_text: {empty_embed_text}")
+    print(f"Chunk URLs ending in #: {trailing_hash_urls}")
+    print(f"Chunks still label-only: {label_only_chunks}")
+    print(f"Chunks with code above {CODE_BLOCK_MAX_CHARS}: {len(oversized_code_chunks)}")
+    print(f"Text-only chunks above {CHILD_MAX_CHARS}: {len(oversized_text_chunks)}")
+    print(f"Chunks above {HARD_MAX_CHARS}: {len(oversized_hard_chunks)}")
+    print(f"Unbalanced code fences in chunks: {len(unbalanced_chunks)}")
+    print(f"Parents above {PARENT_MAX_CHARS}: {len(oversized_parents)}")
+    print(f"Parents without children: {len(parents_without_children)}")
+    print(f"Children missing nonblank lines from their parent: {len(child_containment_failures)}")
+    for doc_id, heading_path, line in child_containment_failures[:3]:
+        print(f"  {doc_id} | {heading_path} | {line}")
+    print(f"Section body lines missing from parents: {len(section_line_failures)}")
+    for doc_id, heading_path, line in section_line_failures[:3]:
+        print(f"  {doc_id} | {heading_path} | {line}")
+    print(f"Missing section lines belonging to dropped labels: {missing_dropped_lines}")
+    print("Content type distribution:")
+    for content_type, count in content_type_counts.items():
+        print(f"  {content_type}: {count}")
+    print(
+        "Chunks with an anchor: "
+        f"{anchor_percentage:.1f}% ({anchored_chunks}/{len(all_chunks)})"
+    )
+    print(f"Chunks with code: {len(chunks_with_code)}")
+    print(f"Chunks without code: {len(chunks_without_code)}")
+    print(
+        "embed_text length (characters): "
+        f"median {median(embed_lengths) if embed_lengths else 0:.1f}, "
+        f"90th percentile {percentile(embed_lengths, 0.9):.1f}, "
+        f"maximum {max(embed_lengths, default=0):.1f}"
+    )
+    print(f"Chunks with embed_text above 4500 characters: {sum(length > 4500 for length in embed_lengths)}")
+
+    samples = random.sample(all_chunks, min(3, len(all_chunks)))
+    print("\nRandom final chunks (formatted JSON):")
+    for sample_index, (doc, chunk) in enumerate(samples):
+        print(f"\nRandom final chunk {sample_index + 1} ({doc.doc_id}):")
+        print(json.dumps(asdict(chunk), indent=2, ensure_ascii=False))
+    if samples:
+        print("\nFull embed_text of first random final chunk:")
+        print(samples[0][1].embed_text)
 
 
 def main() -> None:
@@ -546,15 +735,54 @@ def main() -> None:
         [entry for entry in all_blocks if looks_attached(entry[2])],
     )
 
-    chunk_entries: list[tuple[Document, Section, ChunkDraft]] = []
+    final_records: list[FinalDocumentRecord] = []
+    absorbed_labels: list[tuple[Document, ChunkDraft, list[str]]] = []
+    dropped_labels: list[tuple[Document, ChunkDraft, list[str]]] = []
+    for doc, sections in document_sections:
+        dropped: list[ChunkDraft] = []
+        chunks, parents = chunk_document(doc, dropped_out=dropped)
+        original_drafts = draft_chunks(sections)
+        absorbed_kept, absorbed_dropped = absorb_label_chunks(original_drafts)
+        kept_ids = {id(draft) for draft in absorbed_kept}
+        dropped_ids = {id(draft) for draft in absorbed_dropped}
+        section_by_order = {section.order: section for section in sections}
+        for draft in original_drafts:
+            if not is_label_only(draft.text, draft.has_code):
+                continue
+            section = section_by_order[draft.section_order]
+            if id(draft) in dropped_ids:
+                continue
+            if id(draft) not in kept_ids:
+                absorbed_labels.append((doc, draft, section.heading_path))
+        for draft in dropped:
+            section = section_by_order[draft.section_order]
+            dropped_labels.append((doc, draft, section.heading_path))
+        final_records.append((doc, sections, chunks, parents, dropped))
+
+    chunk_entries: list[tuple[Document, Section, Chunk]] = []
     empty_sections = 0
     split_counts = {kind: 0 for kind in ("paragraph", "list", "table", "code")}
     split_table_examples: list[tuple[Document, Section, Block]] = []
     split_code_examples: list[tuple[Document, Section, Block]] = []
     packed_examples: list[tuple[Document, Section, ChunkDraft]] = []
     coverage_failures: list[tuple[str, list[str], str]] = []
+    missing_dropped_lines = 0
 
-    for doc, sections in document_sections:
+    for doc, sections, chunks, _, dropped in final_records:
+        sections_by_key = {
+            (tuple(section.heading_path), section_url(doc, section.anchor)): section
+            for section in sections
+        }
+        chunk_texts_by_key: dict[tuple[tuple[str, ...], str], list[str]] = {}
+        for chunk in chunks:
+            key = (tuple(chunk.heading_path), chunk.url)
+            chunk_texts_by_key.setdefault(key, []).append(chunk.text)
+            chunk_entries.append((doc, sections_by_key[key], chunk))
+        dropped_lines_by_section: dict[int, set[str]] = {}
+        for draft in dropped:
+            dropped_lines_by_section.setdefault(draft.section_order, set()).update(
+                stripped_nonblank_lines(draft.text)
+            )
         for section in sections:
             source_blocks = split_into_blocks(section.body)
             if not source_blocks:
@@ -589,27 +817,29 @@ def main() -> None:
                         )
                     )
 
-            drafts = draft_chunks_for_section(section)
-            chunk_entries.extend((doc, section, draft) for draft in drafts)
-
             present_lines = {
                 line.strip()
-                for draft in drafts
-                for line in draft.text.splitlines()
+                for text in chunk_texts_by_key.get(
+                    (tuple(section.heading_path), section_url(doc, section.anchor)),
+                    [],
+                )
+                for line in text.splitlines()
                 if line.strip()
             }
-            missing = next(
-                (
-                    line.strip()
-                    for line in section.body.splitlines()
-                    if line.strip() and line.strip() not in present_lines
-                ),
-                None,
-            )
-            if missing is not None:
-                coverage_failures.append((doc.doc_id, section.heading_path, missing))
+            section_missing_line = None
+            for line in stripped_nonblank_lines(section.body):
+                if line in present_lines:
+                    continue
+                if line in dropped_lines_by_section.get(section.order, set()):
+                    missing_dropped_lines += 1
+                elif section_missing_line is None:
+                    section_missing_line = line
+            if section_missing_line is not None:
+                coverage_failures.append(
+                    (doc.doc_id, section.heading_path, section_missing_line)
+                )
 
-    chunk_lengths = [len(draft.text) for _, _, draft in chunk_entries]
+    chunk_lengths = [len(chunk.text) for _, _, chunk in chunk_entries]
     tiny_chunks = [
         entry for entry in chunk_entries if len(entry[2].text) < MIN_CHILD_CHARS
     ]
@@ -631,10 +861,10 @@ def main() -> None:
         entry for entry in chunk_entries if has_unclosed_fence(entry[2].text)
     ]
 
-    print(f"\nTotal chunk drafts: {len(chunk_entries)}")
+    print(f"\nTotal final chunks: {len(chunk_entries)}")
     print(f"Empty sections dropped: {empty_sections}")
     print(
-        "Chunk lengths: "
+        "Final chunk lengths: "
         f"median {median(chunk_lengths) if chunk_lengths else 0:.1f}, "
         f"10th percentile {percentile(chunk_lengths, 0.1):.1f}, "
         f"90th percentile {percentile(chunk_lengths, 0.9):.1f}, "
@@ -652,14 +882,15 @@ def main() -> None:
     print(f"Sections with missing nonblank lines: {len(coverage_failures)}")
     for doc_id, heading_path, line in coverage_failures[:3]:
         print(f"  {doc_id} | {heading_path} | {line}")
+    print(f"Section lines missing because their label draft was dropped: {missing_dropped_lines}")
 
     tiny_percentage = (len(tiny_chunks) / len(chunk_entries) * 100) if chunk_entries else 0
     print(
         f"Tiny chunks (< {MIN_CHILD_CHARS}): {len(tiny_chunks)} "
         f"({tiny_percentage:.1f}%)"
     )
-    for doc, section, draft in tiny_chunks[:5]:
-        print(f"  {section.heading_path}: {draft.text}")
+    for doc, section, chunk in tiny_chunks[:5]:
+        print(f"  {section.heading_path}: {chunk.text}")
 
     print("Blocks split by kind:")
     for kind, count in split_counts.items():
@@ -669,18 +900,17 @@ def main() -> None:
 
     print("\nChunk outliers:")
     print(f"Text-only chunks above {CHILD_MAX_CHARS}: {len(oversized_text)}")
-    for doc, section, draft in oversized_text:
-        print_chunk_outlier(doc, section, draft, include_preview=True)
+    for doc, section, chunk in oversized_text:
+        print_chunk_outlier(doc, section, chunk, include_preview=True)
     print(f"Chunks with code above {CODE_BLOCK_MAX_CHARS}: {len(oversized_code)}")
-    for doc, section, draft in oversized_code:
-        print_chunk_outlier(doc, section, draft, include_preview=False)
+    for doc, section, chunk in oversized_code:
+        print_chunk_outlier(doc, section, chunk, include_preview=False)
 
-    for example in random.sample(chunk_entries, min(3, len(chunk_entries))):
-        print_draft_example("Random chunk", [example])
     print_block_example("Piece of a split table", split_table_examples)
     print_block_example("Piece of a split code block", split_code_examples)
     print_draft_example("Chunk made of several packed blocks", packed_examples)
-    print_parent_report(document_sections)
+    print_parent_report(final_records)
+    print_final_chunk_report(final_records, absorbed_labels, dropped_labels)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
-import app.ingestion.chunker as chunker
+import json
+from dataclasses import asdict
+
 import pytest
+import app.ingestion.chunker as chunker
 from app.ingestion.chunker import (
     Block,
     ChunkDraft,
     Section,
+    absorb_label_chunks,
     build_parents,
+    chunk_document,
     clean_heading,
     detect_matching_closing_fence,
     detect_opening_fence,
@@ -14,6 +19,9 @@ from app.ingestion.chunker import (
     group_children_into_parents,
     hard_split,
     has_fence,
+    is_label_only,
+    make_chunks,
+    make_embed_text,
     merge_tiny,
     pack_units,
     render_sections,
@@ -27,7 +35,7 @@ from app.ingestion.chunker import (
     split_paragraph,
     split_table,
 )
-from app.schemas import Document
+from app.schemas import Chunk, Document, Parent
 
 
 def make_document(text: str, title: str = "Page title") -> Document:
@@ -1009,3 +1017,223 @@ def test_group_children_uses_heading_only_in_first_budget(monkeypatch) -> None:
     )
 
     assert groups == [[0], [1, 2]]
+
+
+def test_is_label_only_counts_visible_words_and_exempts_code() -> None:
+    """Classify short labels while counting the visible text of links."""
+    assert is_label_only("**apiextensions.k8s.io/v1beta1**", False)
+    assert not is_label_only("Node components run on every node.", False)
+    assert is_label_only("[Pods](/docs/pods/)", False)
+    assert not is_label_only(
+        "[Node components run on every node](/docs/nodes/)",
+        False,
+    )
+    assert not is_label_only("**apiextensions.k8s.io/v1beta1**", True)
+
+
+def test_absorb_label_before_content_and_recompute_code_flag() -> None:
+    """Prepend a label to same-section content and recompute its code flag."""
+    drafts = [
+        ChunkDraft(0, "Pods", False),
+        ChunkDraft(0, "```yaml\nkind: Pod\n```", True),
+    ]
+
+    kept, dropped = absorb_label_chunks(drafts)
+
+    assert [draft.text for draft in kept] == [
+        "Pods\n\n```yaml\nkind: Pod\n```"
+    ]
+    assert kept[0].has_code
+    assert dropped == []
+
+
+def test_absorb_label_at_section_end_into_previous_draft() -> None:
+    """Append a trailing label to the previous kept draft in its section."""
+    drafts = [
+        ChunkDraft(0, "Node components run on every node.", False),
+        ChunkDraft(0, "Pods", False),
+    ]
+
+    kept, dropped = absorb_label_chunks(drafts)
+
+    assert [draft.text for draft in kept] == [
+        "Node components run on every node.\n\nPods"
+    ]
+    assert dropped == []
+
+
+def test_absorb_label_never_crosses_sections() -> None:
+    """Drop a lone label rather than merging it into another section."""
+    drafts = [
+        ChunkDraft(0, "Pods", False),
+        ChunkDraft(1, "Node components run on every node.", False),
+    ]
+
+    kept, dropped = absorb_label_chunks(drafts)
+
+    assert kept == [drafts[1]]
+    assert dropped == [drafts[0]]
+
+
+def test_absorb_lone_label_reports_it_as_dropped() -> None:
+    """Return a lone label in the dropped drafts list."""
+    label = ChunkDraft(3, "[Pods](/docs/pods/)", False)
+
+    kept, dropped = absorb_label_chunks([label])
+
+    assert kept == []
+    assert dropped == [label]
+
+
+def test_absorb_consecutive_labels_cascades_in_order() -> None:
+    """Prepend consecutive labels in order to their following content."""
+    drafts = [
+        ChunkDraft(0, "Pods", False),
+        ChunkDraft(0, "Lifecycle", False),
+        ChunkDraft(0, "Node components run on every node.", False),
+    ]
+
+    kept, dropped = absorb_label_chunks(drafts)
+
+    assert [draft.text for draft in kept] == [
+        "Pods\n\nLifecycle\n\nNode components run on every node."
+    ]
+    assert dropped == []
+
+
+def test_absorb_tries_previous_when_next_is_too_large_and_keeps_when_neither_fits(
+    monkeypatch,
+) -> None:
+    """Try the previous neighbor after an oversized next merge, else keep."""
+    monkeypatch.setattr(chunker, "HARD_MAX_CHARS", 20)
+    previous = ChunkDraft(0, "a b c d e", False)
+    label = ChunkDraft(0, "ZZZZ", False)
+    following = ChunkDraft(0, "next content with many words", False)
+
+    kept, dropped = absorb_label_chunks([previous, label, following])
+
+    assert [draft.text for draft in kept] == [
+        "a b c d e\n\nZZZZ",
+        "next content with many words",
+    ]
+    assert dropped == []
+
+    monkeypatch.setattr(chunker, "HARD_MAX_CHARS", 12)
+    kept, dropped = absorb_label_chunks([previous, label, following])
+
+    assert [draft.text for draft in kept] == [previous.text, label.text, following.text]
+    assert dropped == []
+
+
+def test_make_embed_text_uses_heading_path_without_version_or_prefix() -> None:
+    """Format embed text from the path and body without extra metadata."""
+    embed_text = make_embed_text(
+        ["Page title", "Pods", "Lifecycle"],
+        "Node components run on every node.",
+    )
+
+    assert embed_text == (
+        "Page title > Pods > Lifecycle\n\nNode components run on every node."
+    )
+    assert "1.37" not in embed_text
+    assert "search_document:" not in embed_text
+
+
+def test_make_chunks_sets_ids_metadata_urls_and_parent_links() -> None:
+    """Create ordered chunk IDs and copy section and parent metadata."""
+    doc = make_document(
+        "Introduction has useful details about the whole page.\n\n"
+        "# Pods\nNode components run on every node and schedule workloads.",
+    )
+    doc.content_type = ""
+    sections = split_into_sections(doc)
+    drafts = [
+        ChunkDraft(section.order, section.body, False)
+        for section in sections
+        if section.body
+    ]
+    parents, links = build_parents(doc, sections, drafts)
+
+    chunks = make_chunks(doc, sections, drafts, parents, links)
+
+    assert [chunk.chunk_id for chunk in chunks] == [
+        f"{doc.doc_id}::c{index}" for index in range(len(chunks))
+    ]
+    assert chunks[0].url == doc.url
+    assert chunks[1].url == f"{doc.url}#pods"
+    assert all(chunk.content_type == "unknown" for chunk in chunks)
+    assert all(
+        chunk.parent_id in {parent.parent_id for parent in parents}
+        and chunk.doc_id == doc.doc_id
+        for chunk in chunks
+    )
+    chunks[1].heading_path.append("mutated")
+    assert "mutated" not in sections[1].heading_path
+
+
+def test_chunk_document_is_deterministic_and_absorbs_labels() -> None:
+    """Build identical final records on repeated runs and absorb labels."""
+    label = "Pods" + "x" * 600
+    content = "Node components run on every node and host workloads. " * 50
+    doc = make_document(f"# Setup\n{label}\n\n{content}")
+    raw_drafts = draft_chunks(split_into_sections(doc))
+    assert any(draft.text == label and is_label_only(draft.text, False) for draft in raw_drafts)
+
+    first_chunks, first_parents = chunker.chunk_document(doc)
+    second_chunks, second_parents = chunker.chunk_document(doc)
+
+    assert first_chunks == second_chunks
+    assert first_parents == second_parents
+    assert first_chunks[0].text.startswith(f"{label}\n\nNode components run")
+
+
+def test_chunk_document_keeps_parent_child_links_after_absorption() -> None:
+    """Keep every returned parent used and every final chunk linked."""
+    label = "Pods" + "x" * 600
+    content = "Node components run on every node and host workloads. " * 50
+    doc = make_document(f"# Setup\n{label}\n\n{content}")
+    dropped: list[ChunkDraft] = []
+
+    chunks, parents = chunker.chunk_document(doc, dropped_out=dropped)
+    child_counts = {
+        parent.parent_id: sum(chunk.parent_id == parent.parent_id for chunk in chunks)
+        for parent in parents
+    }
+
+    assert all(child_counts.values())
+    assert all(chunk.parent_id in child_counts for chunk in chunks)
+    assert dropped == []
+
+
+def test_chunk_document_returns_dropped_labels() -> None:
+    """Expose standalone dropped labels through the optional output list."""
+    doc = make_document("# Pods\nKubelet")
+    dropped: list[ChunkDraft] = []
+
+    chunks, parents = chunker.chunk_document(doc, dropped_out=dropped)
+
+    assert chunks == []
+    assert parents == []
+    assert [draft.text for draft in dropped] == ["Kubelet"]
+
+
+def test_final_chunks_have_text_and_heading_paths() -> None:
+    """Ensure final chunks contain content and their section path."""
+    doc = make_document("# Pods\nNode components run on every node.")
+
+    chunks, _ = chunker.chunk_document(doc)
+
+    assert chunks
+    assert all(chunk.text.strip() and chunk.heading_path for chunk in chunks)
+
+
+def test_chunk_survives_dataclass_json_round_trip() -> None:
+    """Reconstruct final chunk and parent records from serialized fields."""
+    doc = make_document("# Pods\nNode components run on every node.")
+    chunks, parents = chunker.chunk_document(doc)
+
+    data = json.loads(json.dumps(asdict(chunks[0])))
+    parent_data = json.loads(json.dumps(asdict(parents[0])))
+
+    assert Chunk(**data) == chunks[0]
+    assert Parent(**parent_data) == parents[0]
